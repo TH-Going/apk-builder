@@ -96,7 +96,7 @@ where
     on_progress(2, "正在连接 Google 官方仓库下载轻量 Android Command-line Tools...".to_string());
 
     let mut builder = reqwest::Client::builder()
-        .user_agent("apk-builder/0.1.0")
+        .user_agent(concat!("apk-builder/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(20));
 
     if !settings.network.http_proxy.trim().is_empty() {

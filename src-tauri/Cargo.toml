@@ -1,6 +1,6 @@
 [package]
 name = "apk-builder"
-version = "0.1.0"
+version = "0.1.1"
 description = "apk-builder — DCloud Android 离线打包桌面工具（Rust + Tauri v2 + MCP）"
 authors = ["TH-Going"]
 repository = "https://github.com/TH-Going/apk-builder.git"
@@ -14,10 +14,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 url = "2"
 
