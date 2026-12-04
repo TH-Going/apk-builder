@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
-  Drawer,
   Input,
   Popconfirm,
   Progress,
@@ -77,22 +76,20 @@ export function computeEnvMissingCount(
   return count;
 }
 
-interface EnvDrawerProps {
-  open: boolean;
-  onClose: () => void;
+interface EnvSettingsSectionProps {
   settings: GlobalSettings;
+  draft: GlobalSettings;
   envStatus: EnvStatusReport | null;
+  onPatchDraft: (updater: (prev: GlobalSettings) => GlobalSettings) => void;
   onRefreshEnv: () => Promise<void>;
-  onSaveSettings: (next: GlobalSettings) => Promise<void>;
 }
 
-export const EnvDrawer: React.FC<EnvDrawerProps> = ({
-  open,
-  onClose,
+export const EnvSettingsSection: React.FC<EnvSettingsSectionProps> = ({
   settings,
+  draft,
   envStatus,
+  onPatchDraft,
   onRefreshEnv,
-  onSaveSettings,
 }) => {
   const [checking, setChecking] = useState(false);
   const [installingKey, setInstallingKey] = useState<string | null>(null);
@@ -128,7 +125,7 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
   const missingRequired = useMemo(() => {
     const list: Array<{ type: string; id: string; label: string }> = [];
     if (!envStatus) return list;
-    if (settings.mise.mode !== "manualPaths") {
+    if (draft.mise.mode !== "manualPaths") {
       (envStatus.miseTools || []).forEach((t) => {
         if (!isOptionalMiseTool(t, settings) && t.status !== "installed") {
           list.push({
@@ -140,7 +137,11 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
       });
     }
     if (!envStatus.sdkmanagerPath) {
-      list.push({ type: "bootstrap", id: "android-sdk", label: "轻量 Android SDK" });
+      list.push({
+        type: "bootstrap",
+        id: "android-sdk",
+        label: "轻量 Android SDK",
+      });
     } else {
       (envStatus.androidComponents || []).forEach((c) => {
         if (!isOptionalAndroidComp(c) && c.status !== "installed") {
@@ -149,10 +150,14 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
       });
     }
     if (!envStatus.uniCompilerAvailable) {
-      list.push({ type: "uni", id: "uni-compiler", label: "uni-app 无头编译器" });
+      list.push({
+        type: "uni",
+        id: "uni-compiler",
+        label: "uni-app 无头编译器",
+      });
     }
     return list;
-  }, [envStatus, settings]);
+  }, [envStatus, settings, draft.mise.mode]);
 
   const handleRefresh = async () => {
     setChecking(true);
@@ -187,7 +192,11 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
           text: "正在下载轻量 Android Command-line Tools...",
         });
         await api.bootstrapAndroidSdk();
-        const coreIds = ["platforms;android-36", "build-tools;36.0.0", "platform-tools"];
+        const coreIds = [
+          "platforms;android-36",
+          "build-tools;36.0.0",
+          "platform-tools",
+        ];
         setDownloadProgress({
           percent: 65,
           text: `正在安装核心 Android 组件 (${coreIds.join(" / ")})...`,
@@ -251,7 +260,9 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
 
   const handleImportDcloudSdk = async () => {
     try {
-      const dir = await api.pickDirectory("选择已解压的 DCloud Android 离线 SDK 根目录");
+      const dir = await api.pickDirectory(
+        "选择已解压的 DCloud Android 离线 SDK 根目录"
+      );
       if (!dir) return;
       const profile = await api.registerDcloudSdk(dir);
       await onRefreshEnv();
@@ -272,13 +283,29 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
   };
 
   const handlePickAndroidSdkDir = async () => {
-    try {
-      const dir = await api.pickDirectory("选择 ANDROID_HOME 目录");
-      if (!dir) return;
-      await onSaveSettings({ ...settings, androidSdkDir: dir });
-      await onRefreshEnv();
-    } catch (err) {
-      message.error(formatError(err));
+    const dir = await api.pickDirectory("选择 ANDROID_HOME 目录");
+    if (dir) {
+      onPatchDraft((prev) => ({ ...prev, androidSdkDir: dir }));
+    }
+  };
+
+  const handlePickJavaHome = async () => {
+    const dir = await api.pickDirectory("选择 JAVA_HOME 目录");
+    if (dir) {
+      onPatchDraft((prev) => ({
+        ...prev,
+        mise: { ...prev.mise, manualJavaHome: dir },
+      }));
+    }
+  };
+
+  const handlePickNodeDir = async () => {
+    const dir = await api.pickDirectory("选择 Node.js 目录");
+    if (dir) {
+      onPatchDraft((prev) => ({
+        ...prev,
+        mise: { ...prev.mise, manualNodeDir: dir },
+      }));
     }
   };
 
@@ -286,68 +313,73 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
     missingRequired.length === 0 && settings.dcloudSdks.length > 0;
 
   return (
-    <Drawer
-      title={
-        <Space size={8}>
-          <span>环境与 SDK</span>
-          {isEnvReady ? (
-            <Tooltip title="JDK、Node、Android SDK、无头编译器与 DCloud 离线 SDK 均已配置完成">
-              <Tag color="success" style={{ margin: 0, fontWeight: 400 }}>
-                编译环境已就绪
-              </Tag>
-            </Tooltip>
-          ) : (
-            <Tooltip
-              title={
-                missingRequired.length > 0
-                  ? `缺少：${missingRequired.map((x) => x.label).join("、")}${
-                      settings.dcloudSdks.length === 0
-                        ? "；且尚未导入 DCloud 离线 SDK"
-                        : ""
-                    }`
-                  : "请先在下方导入 DCloud 官方离线 SDK 目录"
-              }
-            >
-              <Tag color="warning" style={{ margin: 0, fontWeight: 400 }}>
-                {missingRequired.length > 0
-                  ? `待补齐 ${missingRequired.length} 项`
-                  : "未导入离线 SDK"}
-              </Tag>
-            </Tooltip>
-          )}
-        </Space>
-      }
-      placement="right"
-      width={620}
-      open={open}
-      onClose={onClose}
-      extra={
-        <Space>
-          <Button
-            size="small"
-            loading={checking}
-            icon={<SyncOutlined />}
-            onClick={handleRefresh}
-          >
-            重新检测
-          </Button>
-          {missingRequired.length > 0 && (
+    <Space direction="vertical" style={{ width: "100%" }} size={16}>
+      {/* 顶部环境状态概览条 */}
+      <div className="settings-card">
+        <div className="setting-row" style={{ padding: "10px 0" }}>
+          <div>
+            <Space size={8}>
+              <span
+                className="status-dot"
+                style={{
+                  background: isEnvReady ? "#52c41a" : "#faad14",
+                }}
+              />
+              <Text strong style={{ fontSize: 13.5 }}>
+                {isEnvReady
+                  ? "编译环境已就绪"
+                  : missingRequired.length > 0
+                  ? `待补齐 ${missingRequired.length} 项基础环境`
+                  : "尚未导入 DCloud 离线 SDK"}
+              </Text>
+              {isEnvReady && (
+                <Tag color="success" style={{ margin: 0, fontSize: 11 }}>
+                  可正常打包
+                </Tag>
+              )}
+            </Space>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 3 }}>
+              {isEnvReady
+                ? `JDK、Node、Android SDK、无头编译器与 ${settings.dcloudSdks.length} 个离线 SDK 均已就绪`
+                : missingRequired.length > 0
+                ? `缺少：${missingRequired.map((x) => x.label).join("、")}${
+                    settings.dcloudSdks.length === 0
+                      ? "；且尚未导入 DCloud 离线 SDK"
+                      : ""
+                  }`
+                : "请先在下方导入已解压的 DCloud 官方离线 SDK 目录"}
+            </div>
+          </div>
+          <Space size={8} style={{ flexShrink: 0 }}>
             <Button
               size="small"
-              type="primary"
-              loading={installingKey === "__all__"}
-              icon={<DownloadOutlined />}
-              onClick={handleInstallAllMissing}
+              loading={checking}
+              icon={<SyncOutlined />}
+              onClick={handleRefresh}
             >
-              一键补齐（{missingRequired.length}）
+              重新检测
             </Button>
-          )}
-        </Space>
-      }
-    >
-      <Space direction="vertical" style={{ width: "100%" }} size={18}>
+            {missingRequired.length > 0 && (
+              <Button
+                size="small"
+                type="primary"
+                loading={installingKey === "__all__"}
+                icon={<DownloadOutlined />}
+                onClick={handleInstallAllMissing}
+              >
+                一键补齐 ({missingRequired.length})
+              </Button>
+            )}
+          </Space>
+        </div>
+
         {downloadProgress && (
-          <div>
+          <div
+            style={{
+              borderTop: "1px solid #f1f5f9",
+              padding: "10px 0 8px",
+            }}
+          >
             <Text type="secondary" style={{ fontSize: 12 }}>
               {downloadProgress.text}
             </Text>
@@ -358,42 +390,37 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
             />
           </div>
         )}
+      </div>
 
-        {/* 1. DCloud 离线 SDK */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 8,
-            }}
-          >
-            <Space size={8}>
-              <Text strong>DCloud 离线 SDK</Text>
-              <a
-                style={{ fontSize: 12 }}
-                onClick={() => api.openExternalUrl(DCLOUD_DOWNLOAD_URL)}
-              >
-                uni-app 下载 ↗
-              </a>
-              <a
-                style={{ fontSize: 12 }}
-                onClick={() => api.openExternalUrl(UNIAPPX_DOWNLOAD_URL)}
-              >
-                uni-app x 下载 ↗
-              </a>
-            </Space>
-            <Button
-              size="small"
-              type="primary"
-              ghost
-              icon={<PlusOutlined />}
-              onClick={handleImportDcloudSdk}
+      {/* 1. DCloud 离线 SDK */}
+      <div className="settings-card">
+        <div className="settings-card-head">
+          <Space size={10} wrap>
+            <span className="settings-card-title">DCloud 离线 SDK</span>
+            <a
+              style={{ fontSize: 12 }}
+              onClick={() => api.openExternalUrl(DCLOUD_DOWNLOAD_URL)}
             >
-              导入 SDK 目录
-            </Button>
-          </div>
+              uni-app 下载 ↗
+            </a>
+            <a
+              style={{ fontSize: 12 }}
+              onClick={() => api.openExternalUrl(UNIAPPX_DOWNLOAD_URL)}
+            >
+              uni-app x 下载 ↗
+            </a>
+          </Space>
+          <Button
+            size="small"
+            type="primary"
+            ghost
+            icon={<PlusOutlined />}
+            onClick={handleImportDcloudSdk}
+          >
+            导入 SDK 目录
+          </Button>
+        </div>
+        <div style={{ paddingBottom: 8 }}>
           <Table
             size="small"
             pagination={false}
@@ -406,7 +433,9 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
                 render: (_, r) => (
                   <div>
                     <Space size={6} wrap>
-                      <Text strong>{r.label}</Text>
+                      <Text strong style={{ fontSize: 13 }}>
+                        {r.label}
+                      </Text>
                       <Tag
                         color={
                           r.sdkKind === "uniappx_vapor"
@@ -429,7 +458,12 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
                     </Space>
                     <div
                       className="mono"
-                      style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}
+                      style={{
+                        fontSize: 11.5,
+                        color: "#64748b",
+                        marginTop: 2,
+                        wordBreak: "break-all",
+                      }}
                     >
                       {r.sdkRoot}
                     </div>
@@ -438,7 +472,8 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
               },
               {
                 title: "",
-                width: 64,
+                width: 60,
+                align: "right",
                 render: (_, r) => (
                   <Popconfirm
                     title={`移除 ${r.label}？`}
@@ -453,73 +488,78 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
             ]}
           />
         </div>
+      </div>
 
-        {/* 2. 工具链与编译器 */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 8,
-            }}
+      {/* 2. 基础运行时 */}
+      <div className="settings-card">
+        <div className="settings-card-head">
+          <span className="settings-card-title">
+            基础运行时（JDK / Node / pnpm）
+          </span>
+          <Segmented
+            size="small"
+            value={
+              draft.mise.mode === "manualPaths" ? "manualPaths" : "managedMise"
+            }
+            onChange={(v) =>
+              onPatchDraft((prev) => ({
+                ...prev,
+                mise: {
+                  ...prev.mise,
+                  mode: v === "manualPaths" ? "manualPaths" : "managedMise",
+                },
+              }))
+            }
+            options={[
+              { label: "自动托管", value: "managedMise" },
+              { label: "本机路径", value: "manualPaths" },
+            ]}
+          />
+        </div>
+
+        {draft.mise.mode === "manualPaths" ? (
+          <Space
+            direction="vertical"
+            style={{ width: "100%", paddingBottom: 12 }}
+            size={12}
           >
-            <Text strong>基础运行时（JDK / Node / pnpm）</Text>
-            <Segmented
-              size="small"
-              value={
-                settings.mise.mode === "manualPaths"
-                  ? "manualPaths"
-                  : "managedMise"
-              }
-              onChange={(v) =>
-                onSaveSettings({
-                  ...settings,
-                  mise: {
-                    ...settings.mise,
-                    mode: v === "manualPaths" ? "manualPaths" : "managedMise",
-                  },
-                })
-              }
-              options={[
-                { label: "自动托管", value: "managedMise" },
-                { label: "本机路径", value: "manualPaths" },
-              ]}
-            />
-          </div>
-
-          {settings.mise.mode === "manualPaths" ? (
-            <Space direction="vertical" style={{ width: "100%" }} size={10}>
-              <div>
-                <FieldLabel text="JAVA_HOME" />
+            <div>
+              <FieldLabel text="JAVA_HOME" />
+              <Space.Compact style={{ width: "100%" }}>
                 <Input
-                  size="small"
                   className="mono"
-                  value={settings.mise.manualJavaHome || ""}
+                  placeholder="例如：C:\Program Files\Java\jdk-17"
+                  value={draft.mise.manualJavaHome || ""}
                   onChange={(e) =>
-                    onSaveSettings({
-                      ...settings,
-                      mise: { ...settings.mise, manualJavaHome: e.target.value },
-                    })
+                    onPatchDraft((prev) => ({
+                      ...prev,
+                      mise: { ...prev.mise, manualJavaHome: e.target.value },
+                    }))
                   }
                 />
-              </div>
-              <div>
-                <FieldLabel text="Node.js 目录" />
+                <Button onClick={handlePickJavaHome}>选择</Button>
+              </Space.Compact>
+            </div>
+            <div>
+              <FieldLabel text="Node.js 目录" />
+              <Space.Compact style={{ width: "100%" }}>
                 <Input
-                  size="small"
                   className="mono"
-                  value={settings.mise.manualNodeDir || ""}
+                  placeholder="例如：C:\Program Files\nodejs"
+                  value={draft.mise.manualNodeDir || ""}
                   onChange={(e) =>
-                    onSaveSettings({
-                      ...settings,
-                      mise: { ...settings.mise, manualNodeDir: e.target.value },
-                    })
+                    onPatchDraft((prev) => ({
+                      ...prev,
+                      mise: { ...prev.mise, manualNodeDir: e.target.value },
+                    }))
                   }
                 />
-              </div>
-            </Space>
-          ) : (
+                <Button onClick={handlePickNodeDir}>选择</Button>
+              </Space.Compact>
+            </div>
+          </Space>
+        ) : (
+          <div style={{ paddingBottom: 8 }}>
             <Table
               size="small"
               pagination={false}
@@ -529,8 +569,8 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
                 {
                   title: "运行时",
                   render: (_, r) => (
-                    <Space size={6}>
-                      <Text className="mono" strong>
+                    <Space size={6} wrap>
+                      <Text className="mono" strong style={{ fontSize: 12.5 }}>
                         {r.name}@{r.version}
                       </Text>
                       <Text type="secondary" style={{ fontSize: 11.5 }}>
@@ -541,7 +581,7 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
                 },
                 {
                   title: "状态",
-                  width: 90,
+                  width: 88,
                   align: "right",
                   render: (_, r) =>
                     r.status === "installed" ? (
@@ -562,76 +602,104 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
                 },
               ]}
             />
+          </div>
+        )}
+      </div>
+
+      {/* 3. Android SDK 与前端编译器 */}
+      <div className="settings-card">
+        <div className="settings-card-head">
+          <span className="settings-card-title">Android SDK 与前端编译器</span>
+          {!envStatus?.sdkmanagerPath && (
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              loading={installingKey === "android-sdk"}
+              onClick={() => handleInstallSingle("bootstrap", "android-sdk")}
+            >
+              下载轻量 Android SDK
+            </Button>
           )}
         </div>
 
-        {/* 3. Android SDK & 无头编译器 */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 8,
-            }}
-          >
-            <Text strong>Android SDK 与无头编译器</Text>
-            {!envStatus?.sdkmanagerPath && (
-              <Button
-                size="small"
-                type="primary"
-                ghost
-                loading={installingKey === "android-sdk"}
-                onClick={() => handleInstallSingle("bootstrap", "android-sdk")}
-              >
-                下载轻量 Android SDK
-              </Button>
-            )}
-          </div>
-
-          <div className="setting-row" style={{ paddingTop: 4 }}>
-            <div>
-              <div style={{ fontWeight: 500, fontSize: 13 }}>
-                uni-app 前端无头编译器
-              </div>
-              <div className="mono" style={{ fontSize: 11.5, color: "#64748b" }}>
-                {envStatus?.uniCompilerAvailable
-                  ? envStatus.uniCompilerPath || envStatus.uniCompilerSource
-                  : "未安装（安装后免开 HBuilderX）"}
-              </div>
+        <div className="setting-row" style={{ paddingTop: 4 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 500, fontSize: 13 }}>
+              uni-app 前端无头编译器
             </div>
-            {envStatus?.uniCompilerAvailable ? (
-              <Badge status="success" text="就绪" />
-            ) : (
-              <Button
-                size="small"
-                type="primary"
-                ghost
-                loading={installingKey === "uni-compiler"}
-                onClick={() => handleInstallSingle("uni", "uni-compiler")}
-              >
-                安装
-              </Button>
-            )}
+            <div
+              className="mono"
+              style={{
+                fontSize: 11.5,
+                color: "#64748b",
+                wordBreak: "break-all",
+              }}
+            >
+              {envStatus?.uniCompilerAvailable
+                ? envStatus.uniCompilerPath || envStatus.uniCompilerSource
+                : "未安装（安装后免开 HBuilderX）"}
+            </div>
           </div>
+          {envStatus?.uniCompilerAvailable ? (
+            <Badge status="success" text="就绪" />
+          ) : (
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              loading={installingKey === "uni-compiler"}
+              onClick={() => handleInstallSingle("uni", "uni-compiler")}
+            >
+              安装
+            </Button>
+          )}
+        </div>
 
-          <div style={{ marginTop: 8, marginBottom: 8 }}>
-            <FieldLabel text="ANDROID_HOME" />
-            <Space.Compact style={{ width: "100%" }}>
+        <div
+          style={{
+            borderTop: "1px solid #f1f5f9",
+            padding: "12px 0",
+          }}
+        >
+          <Space direction="vertical" style={{ width: "100%" }} size={12}>
+            <div>
+              <FieldLabel text="ANDROID_HOME" />
+              <Space.Compact style={{ width: "100%" }}>
+                <Input
+                  className="mono"
+                  value={draft.androidSdkDir}
+                  onChange={(e) =>
+                    onPatchDraft((prev) => ({
+                      ...prev,
+                      androidSdkDir: e.target.value,
+                    }))
+                  }
+                />
+                <Button onClick={handlePickAndroidSdkDir}>选择</Button>
+              </Space.Compact>
+            </div>
+            <div>
+              <FieldLabel
+                text="HBuilderX CLI 路径（可选）"
+                tip="仅在需要调用本机 HBuilderX cli.exe 编译前端资源时填写，已安装无头编译器时可留空"
+              />
               <Input
-                size="small"
                 className="mono"
-                value={settings.androidSdkDir}
+                placeholder="可选，例如：D:\HBuilderX\cli.exe"
+                value={draft.hbuilderxCliPath}
                 onChange={(e) =>
-                  onSaveSettings({ ...settings, androidSdkDir: e.target.value })
+                  onPatchDraft((prev) => ({
+                    ...prev,
+                    hbuilderxCliPath: e.target.value,
+                  }))
                 }
               />
-              <Button size="small" onClick={handlePickAndroidSdkDir}>
-                更改
-              </Button>
-            </Space.Compact>
-          </div>
+            </div>
+          </Space>
+        </div>
 
+        <div style={{ paddingBottom: 8 }}>
           <Table
             size="small"
             pagination={false}
@@ -641,21 +709,23 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
               {
                 title: "Android 组件",
                 render: (_, r) => (
-                  <div>
-                    <Text style={{ fontSize: 12.5 }}>{r.label}</Text>
-                    <Text
-                      type="secondary"
-                      className="mono"
-                      style={{ fontSize: 11, marginLeft: 8 }}
-                    >
-                      {r.id}
-                    </Text>
-                  </div>
+                  <Tooltip title={r.id}>
+                    <div>
+                      <Text style={{ fontSize: 12.5 }}>{r.label}</Text>
+                      <Text
+                        type="secondary"
+                        className="mono"
+                        style={{ fontSize: 11, marginLeft: 8 }}
+                      >
+                        {r.id}
+                      </Text>
+                    </div>
+                  </Tooltip>
                 ),
               },
               {
                 title: "状态",
-                width: 90,
+                width: 88,
                 align: "right",
                 render: (_, r) =>
                   r.status === "installed" ? (
@@ -675,7 +745,7 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
             ]}
           />
         </div>
-      </Space>
-    </Drawer>
+      </div>
+    </Space>
   );
 };

@@ -39,6 +39,7 @@ import type {
 } from "../types";
 import { FieldLabel } from "./FieldLabel";
 import { getProjectSourceDir } from "./OverviewTab";
+import { isUniAppXKind } from "../utils/projectKind";
 
 const { Text } = Typography;
 
@@ -127,7 +128,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
     hooksClass: "",
   });
 
-  const isUniAppX = project.projectKind === "uniappx";
+  const isUniAppX = isUniAppXKind(project.projectKind);
   const appkeyValidation = isUniAppX
     ? null
     : getAppKeyValidation(project.dcloudAppkey, project.signing);

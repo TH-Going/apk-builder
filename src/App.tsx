@@ -49,12 +49,20 @@ import type {
   ProjectConfig,
 } from "./types";
 import { BuildPanel } from "./components/BuildPanel";
-import { EnvDrawer, computeEnvMissingCount } from "./components/EnvDrawer";
-import { SettingsDrawer } from "./components/SettingsDrawer";
+import { computeEnvMissingCount } from "./components/EnvSettingsSection";
+import {
+  SettingsModal,
+  type SettingsSectionKey,
+} from "./components/SettingsModal";
 import { ImportProjectModal } from "./components/ImportProjectModal";
 import { OverviewTab } from "./components/OverviewTab";
 import { ConfigTab } from "./components/ConfigTab";
 import { ManifestAndroidPanel } from "./components/ManifestAndroidPanel";
+import {
+  getProjectKindMeta,
+  isUniAppXKind,
+  matchesSdkKind,
+} from "./utils/projectKind";
 
 const { Title, Text } = Typography;
 
@@ -78,15 +86,12 @@ function isProjectQuickReady(
   proj: ProjectConfig,
   settings: GlobalSettings | null
 ): boolean {
-  const isUniAppX = proj.projectKind === "uniappx";
+  const isUniAppX = isUniAppXKind(proj.projectKind);
   const matchedSdk = settings?.dcloudSdks.find(
     (s) => s.id === proj.sdkProfileId
   );
   const sdkMatches = Boolean(
-    matchedSdk &&
-      (isUniAppX
-        ? Boolean(matchedSdk.sdkKind && matchedSdk.sdkKind.startsWith("uniappx"))
-        : !matchedSdk.sdkKind || matchedSdk.sdkKind === "uniapp")
+    matchedSdk && matchesSdkKind(proj.projectKind, matchedSdk.sdkKind)
   );
   const hasIdentity = Boolean(
     (isUniAppX || proj.dcloudAppkey?.trim()) &&
@@ -116,8 +121,17 @@ export default function App() {
   const [syncingManifest, setSyncingManifest] = useState(false);
 
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [envDrawerOpen, setEnvDrawerOpen] = useState(false);
-  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] =
+    useState<SettingsSectionKey>("general");
+
+  const openSettings = useCallback(
+    (section: SettingsSectionKey = "general") => {
+      setSettingsSection(section);
+      setSettingsOpen(true);
+    },
+    []
+  );
 
   // 静默预检：仅失败或有版本提醒时弹窗
   const [preflightBlockModal, setPreflightBlockModal] =
@@ -318,9 +332,27 @@ export default function App() {
       const shouldFillPkg =
         !activeProject.applicationId.trim() ||
         activeProject.applicationId.trim().startsWith("com.corp.");
+      const nextProjectKind =
+        draft.projectKind || activeProject.projectKind || "uniapp";
+      const allSdks = settings?.dcloudSdks || [];
+      const currentSdk = allSdks.find(
+        (s) => s.id === activeProject.sdkProfileId
+      );
+      const keepCurrentSdk =
+        currentSdk && matchesSdkKind(nextProjectKind, currentSdk.sdkKind);
+      const fallbackSdk = keepCurrentSdk
+        ? currentSdk
+        : allSdks.find((s) => matchesSdkKind(nextProjectKind, s.sdkKind));
+
       const nextProj: ProjectConfig = {
         ...activeProject,
-        projectKind: draft.projectKind || activeProject.projectKind || "uniapp",
+        projectKind: nextProjectKind,
+        sdkProfileId: keepCurrentSdk
+          ? activeProject.sdkProfileId
+          : fallbackSdk?.id || "",
+        ...(fallbackSdk && !keepCurrentSdk
+          ? { compileSdk: fallbackSdk.defaultCompileSdk || activeProject.compileSdk }
+          : {}),
         appId: draft.appId,
         appName: draft.appName,
         ...(shouldFillPkg && draft.applicationId
@@ -388,7 +420,7 @@ export default function App() {
 
   const jumpToConfigSection = (sectionId: string) => {
     if (sectionId === "env") {
-      setEnvDrawerOpen(true);
+      openSettings("env");
       return;
     }
     setWorkspaceTab("config");
@@ -406,13 +438,15 @@ export default function App() {
   const compatibleSdks = useMemo(() => {
     const list = settings?.dcloudSdks || [];
     if (!activeProject) return list;
-    const isUniAppX = activeProject.projectKind === "uniappx";
     return list.filter((s) =>
-      isUniAppX
-        ? Boolean(s.sdkKind && s.sdkKind.startsWith("uniappx"))
-        : !s.sdkKind || s.sdkKind === "uniapp"
+      matchesSdkKind(activeProject.projectKind, s.sdkKind)
     );
   }, [settings?.dcloudSdks, activeProject]);
+
+  const activeKindMeta = useMemo(
+    () => getProjectKindMeta(activeProject?.projectKind),
+    [activeProject?.projectKind]
+  );
 
   const filteredProjects = projects.filter(
     (p) =>
@@ -624,7 +658,7 @@ export default function App() {
           <div className="sidebar-footer">
             <div
               className="footer-entry"
-              onClick={() => setSettingsDrawerOpen(true)}
+              onClick={() => openSettings("general")}
             >
               <Space size={8}>
                 <SettingOutlined style={{ color: "#64748b" }} />
@@ -632,10 +666,14 @@ export default function App() {
               </Space>
               <Space size={6}>
                 {envMissingCount > 0 && (
-                  <Tooltip title={`编译环境缺 ${envMissingCount} 项`}>
+                  <Tooltip title={`编译环境缺 ${envMissingCount} 项，点击前往补齐`}>
                     <span
                       className="status-dot"
                       style={{ background: "#faad14" }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSettings("env");
+                      }}
                     />
                   </Tooltip>
                 )}
@@ -648,6 +686,10 @@ export default function App() {
                         fontSize: 11,
                         lineHeight: "18px",
                         padding: "0 6px",
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSettings("mcp");
                       }}
                     >
                       MCP
@@ -690,27 +732,17 @@ export default function App() {
                       <Title level={4} style={{ margin: 0 }}>
                         {activeProject.displayName}
                       </Title>
-                      {activeProject.projectKind === "uniappx" && (
-                        <Tag color="purple" style={{ margin: 0 }}>
-                          uni-app x
-                        </Tag>
-                      )}
+                      <Tag color={activeKindMeta.color} style={{ margin: 0 }}>
+                        {activeKindMeta.label}
+                      </Tag>
                       <Space size={6}>
                         <Select
                           size="small"
                           variant="filled"
                           popupMatchSelectWidth={false}
                           style={{ minWidth: 180 }}
-                          placeholder={
-                            activeProject.projectKind === "uniappx"
-                              ? "绑定 uni-app x SDK"
-                              : "绑定离线 SDK"
-                          }
-                          notFoundContent={
-                            activeProject.projectKind === "uniappx"
-                              ? "暂无 uni-app x SDK，请在系统设置中导入"
-                              : "暂无 uni-app SDK，请在系统设置中导入"
-                          }
+                          placeholder={activeKindMeta.sdkPlaceholder}
+                          notFoundContent={activeKindMeta.sdkNotFound}
                           value={
                             compatibleSdks.some(
                               (s) => s.id === activeProject.sdkProfileId
@@ -732,13 +764,7 @@ export default function App() {
                             label: s.label,
                           }))}
                         />
-                        <Tooltip
-                          title={
-                            activeProject.projectKind === "uniappx"
-                              ? "绑定当前项目使用的 uni-app x Android 离线 SDK（已按工程类型过滤）"
-                              : "绑定当前项目使用的 uni-app Android 离线 SDK（已按工程类型过滤）"
-                          }
-                        >
+                        <Tooltip title={activeKindMeta.sdkTooltip}>
                           <span
                             style={{
                               color: "#94a3b8",
@@ -830,7 +856,7 @@ export default function App() {
                     onClose={() => setBuildSnapshot(null)}
                     onClearLogs={() => setBuildLogs([])}
                     onCancelBuild={handleCancelBuild}
-                    onOpenSettings={() => setSettingsDrawerOpen(true)}
+                    onOpenSettings={() => openSettings("network")}
                     onCleanWorkspace={async () => {
                       if (!activeProject) return;
                       try {
@@ -890,35 +916,28 @@ export default function App() {
         </main>
       </div>
 
-      {/* ==================== 抽屉与弹窗 ==================== */}
+      {/* ==================== 弹窗 ==================== */}
       {settings && (
-        <EnvDrawer
-          open={envDrawerOpen}
-          onClose={() => setEnvDrawerOpen(false)}
+        <SettingsModal
+          open={settingsOpen}
+          initialSection={settingsSection}
+          onClose={() => setSettingsOpen(false)}
           settings={settings}
           envStatus={envStatus}
+          envMissingCount={envMissingCount}
+          mcpStatus={mcpStatus}
+          mcpCatalog={mcpCatalog}
+          activeProject={activeProject}
           onRefreshEnv={refreshEnvAndSettings}
           onSaveSettings={async (next) => {
             const saved = await api.saveSettings(next);
             setSettings(saved);
-          }}
-        />
-      )}
-
-      {settings && (
-        <SettingsDrawer
-          open={settingsDrawerOpen}
-          onClose={() => setSettingsDrawerOpen(false)}
-          settings={settings}
-          envMissingCount={envMissingCount}
-          onOpenEnvDrawer={() => setEnvDrawerOpen(true)}
-          mcpStatus={mcpStatus}
-          mcpCatalog={mcpCatalog}
-          activeProject={activeProject}
-          onSaveSettings={async (next) => {
-            const saved = await api.saveSettings(next);
-            setSettings(saved);
-            setMcpStatus(await api.getMcpStatus());
+            const [e, m] = await Promise.all([
+              api.checkEnvStatus(),
+              api.getMcpStatus(),
+            ]);
+            setEnvStatus(e);
+            setMcpStatus(m);
           }}
           onToggleMcp={async (enabled, port) => {
             const st = await api.toggleMcpService(enabled, port);

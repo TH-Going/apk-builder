@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Button, Input, Modal, Space, Typography, message } from "antd";
+import { Button, Input, Modal, Space, Tag, Typography, message } from "antd";
 import { FolderAddOutlined, LoadingOutlined } from "@ant-design/icons";
 import { api, formatError } from "../api";
 import type {
@@ -7,6 +7,7 @@ import type {
   ProjectConfig,
   ScannedProjectDraft,
 } from "../types";
+import { getProjectKindMeta, matchesSdkKind } from "../utils/projectKind";
 import { FieldLabel } from "./FieldLabel";
 
 const { Text } = Typography;
@@ -57,17 +58,15 @@ export const ImportProjectModal: React.FC<ImportProjectModalProps> = ({
     if (!scanDraft) return;
     setCreating(true);
     try {
-      const isUniAppX = scanDraft.projectKind === "uniappx";
+      const projectKind = scanDraft.projectKind || "uniapp";
       const defaultSdk = sdkProfiles.find((s) =>
-        isUniAppX
-          ? Boolean(s.sdkKind && s.sdkKind.startsWith("uniappx"))
-          : !s.sdkKind || s.sdkKind === "uniapp"
+        matchesSdkKind(projectKind, s.sdkKind)
       );
       const newProj: ProjectConfig = {
         id: "",
         displayName: (newProjName || scanDraft.folderName).trim(),
         sdkProfileId: defaultSdk?.id || "",
-        projectKind: isUniAppX ? "uniappx" : "uniapp",
+        projectKind,
         appId: scanDraft.appId,
         appName: scanDraft.appName,
         applicationId: scanDraft.applicationId,
@@ -224,8 +223,13 @@ export const ImportProjectModal: React.FC<ImportProjectModalProps> = ({
                 <div>
                   <Text type="secondary">appid：</Text>
                   <span className="mono">{scanDraft.appId}</span> ·{" "}
-                  {scanDraft.projectKind === "uniappx" ? "uni-app x 工程" : "uni-app 工程"} · UTS 插件{" "}
-                  {scanDraft.utsDetected.length} 个
+                  <Tag
+                    color={getProjectKindMeta(scanDraft.projectKind).color}
+                    style={{ margin: "0 2px", fontSize: 11.5 }}
+                  >
+                    {getProjectKindMeta(scanDraft.projectKind).label}
+                  </Tag>{" "}
+                  · UTS 插件 {scanDraft.utsDetected.length} 个
                 </div>
               </Space>
             </div>

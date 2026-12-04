@@ -14,14 +14,7 @@ fn project_json_path(state: &AppState, project_id: &str) -> PathBuf {
 }
 
 fn detect_project_kind_from_manifest(proj: &ProjectConfig) -> Option<String> {
-    let mpath = resource_loader::resolve_project_manifest_path(proj)?;
-    let raw = std::fs::read_to_string(&mpath).ok()?;
-    let val = crate::utils::paths::parse_jsonc_str(&raw).ok()?;
-    if val.get("uni-app-x").is_some() {
-        Some("uniappx".to_string())
-    } else {
-        None
-    }
+    resource_loader::detect_project_kind_for_project(proj)
 }
 
 pub fn list_projects(state: &AppState) -> AppResult<Vec<ProjectConfig>> {
@@ -36,10 +29,8 @@ pub fn list_projects(state: &AppState) -> AppResult<Vec<ProjectConfig>> {
         if pjson.exists() {
             if let Ok(mut proj) = read_json_file::<ProjectConfig>(&pjson) {
                 proj.signing.has_saved_secret = keytool::has_signing_secret(&proj.id);
-                if proj.project_kind == "uniapp" {
-                    if let Some(detected) = detect_project_kind_from_manifest(&proj) {
-                        proj.project_kind = detected;
-                    }
+                if let Some(detected) = detect_project_kind_from_manifest(&proj) {
+                    proj.project_kind = detected;
                 }
                 list.push(proj);
             }
@@ -56,10 +47,8 @@ pub fn get_project(state: &AppState, project_id: &str) -> AppResult<ProjectConfi
     }
     let mut proj: ProjectConfig = read_json_file(&pjson)?;
     proj.signing.has_saved_secret = keytool::has_signing_secret(&proj.id);
-    if proj.project_kind == "uniapp" {
-        if let Some(detected) = detect_project_kind_from_manifest(&proj) {
-            proj.project_kind = detected;
-        }
+    if let Some(detected) = detect_project_kind_from_manifest(&proj) {
+        proj.project_kind = detected;
     }
     Ok(proj)
 }
@@ -189,6 +178,7 @@ pub fn relocate_directory(
     let mut proj = get_project(state, project_id)?;
     let draft = resource_loader::scan_project_directory(Path::new(dir_path))?;
     proj.resource_source = draft.resource_source;
+    proj.project_kind = draft.project_kind;
     if !draft.uts_detected.is_empty() {
         proj.uts.detected_modules = draft.uts_detected;
     }

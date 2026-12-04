@@ -370,6 +370,168 @@ body,
 .setting-row + .setting-row {
   border-top: 1px solid #f1f5f9;
 }
+.setting-row-title {
+  font-weight: 500;
+  font-size: 13px;
+  color: #0f172a;
+  line-height: 1.4;
+}
+.setting-row-desc {
+  font-size: 12px;
+  color: #64748b;
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+/* 系统设置中心弹窗（左侧分类 + 右侧卡片） */
+.settings-modal .ant-modal-content {
+  padding: 0 !important;
+  overflow: hidden;
+  border-radius: 12px;
+}
+.settings-modal .ant-modal-close {
+  top: 8px;
+  right: 12px;
+}
+.settings-shell {
+  display: flex;
+  height: min(76vh, 620px);
+  min-height: 460px;
+  background: #f6f8fb;
+}
+.settings-nav {
+  width: 204px;
+  flex-shrink: 0;
+  background: #ffffff;
+  border-right: 1px solid #e6ebf2;
+  display: flex;
+  flex-direction: column;
+}
+.settings-nav-header {
+  height: 54px;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  font-size: 15px;
+  font-weight: 600;
+  color: #0f172a;
+  border-bottom: 1px solid #f1f5f9;
+}
+.settings-nav-list {
+  flex: 1;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+}
+.settings-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #475569;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.settings-nav-item:hover {
+  background: #f8fafc;
+  color: #0f172a;
+}
+.settings-nav-item.active {
+  background: #eff6ff;
+  color: #1677ff;
+}
+.settings-nav-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.settings-nav-icon {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+}
+.settings-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+.settings-nav-badge.warn {
+  background: #fff7e6;
+  color: #d46b08;
+  border: 1px solid #ffd591;
+}
+.settings-nav-footer {
+  padding: 10px 16px;
+  border-top: 1px solid #f1f5f9;
+  background: #fafbfd;
+}
+.settings-content-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #f6f8fb;
+}
+.settings-content-topbar {
+  height: 40px;
+  flex-shrink: 0;
+}
+.settings-content-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 2px 22px 22px;
+}
+.settings-card {
+  background: #ffffff;
+  border: 1px solid #e6ebf2;
+  border-radius: 10px;
+  padding: 4px 16px;
+}
+.settings-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0 10px;
+}
+.settings-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.settings-footer {
+  padding: 10px 22px;
+  background: #ffffff;
+  border-top: 1px solid #e6ebf2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  transition: background 0.15s ease;
+}
+.settings-footer.dirty {
+  background: #fffbeb;
+  border-top-color: #fde68a;
+}
+.settings-footer-status {
+  display: flex;
+  align-items: center;
+}
 .icon-dropzone {
   border: 1px dashed #cbd5e1;
   border-radius: 10px;

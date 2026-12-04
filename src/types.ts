@@ -99,7 +99,7 @@ export interface ProjectConfig {
   id: string;
   displayName: string;
   sdkProfileId: string;
-  projectKind?: "uniapp" | "uniappx" | string;
+  projectKind?: "uniapp" | "uniappx_vapor" | "uniappx_vdom" | "uniappx" | string;
   appId: string;
   appName: string;
   applicationId: string;
@@ -134,7 +134,7 @@ export interface ScannedProjectDraft {
   scannedFilesCount: number;
   manifestPath?: string | null;
   resourceType: string;
-  projectKind?: "uniapp" | "uniappx" | string;
+  projectKind?: "uniapp" | "uniappx_vapor" | "uniappx_vdom" | "uniappx" | string;
   appId: string;
   appName: string;
   applicationId: string;

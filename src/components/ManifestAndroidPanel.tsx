@@ -340,7 +340,8 @@ export const ManifestAndroidPanel: React.FC<ManifestAndroidPanelProps> = ({
           </Col>
           <Col span={24}>
             <FieldLabel text="应用描述 (description)" />
-            <Input
+            <Input.TextArea
+              autoSize={{ minRows: 2, maxRows: 6 }}
               placeholder="简要描述应用用途"
               value={manifestData.description}
               onChange={(e) => commitAutoSync({ description: e.target.value })}

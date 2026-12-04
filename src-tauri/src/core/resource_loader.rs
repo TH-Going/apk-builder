@@ -618,14 +618,12 @@ pub fn scan_project_directory(dir: &Path) -> AppResult<ScannedProjectDraft> {
         },
     };
 
-    let is_uniappx = manifest
-        .as_ref()
-        .map(|m| m.get("uni-app-x").is_some())
-        .unwrap_or(false)
-        || valid_rel_paths
-            .iter()
-            .any(|(r, _)| r.to_lowercase().ends_with(".uvue"));
-    let project_kind = if is_uniappx { "uniappx" } else { "uniapp" }.to_string();
+    let project_kind = classify_project_kind(
+        manifest.as_ref(),
+        pkg_json.as_ref(),
+        &valid_rel_paths,
+        Some(dir),
+    );
 
     Ok(ScannedProjectDraft {
         folder_name,
@@ -1022,6 +1020,107 @@ pub fn patch_manifest_version_text(
     } else {
         None
     }
+}
+
+/// 判定项目工程类型："uniapp" | "uniappx_vapor" | "uniappx_vdom"
+pub fn classify_project_kind(
+    manifest: Option<&Value>,
+    pkg_json: Option<&Value>,
+    rel_paths: &[(String, PathBuf)],
+    project_dir: Option<&Path>,
+) -> String {
+    let ux_node = manifest.and_then(|m| m.get("uni-app-x"));
+    let has_uvue_file = rel_paths
+        .iter()
+        .any(|(r, _)| r.to_lowercase().ends_with(".uvue"))
+        || project_dir
+            .map(|d| d.join("App.uvue").exists() || d.join("src").join("App.uvue").exists())
+            .unwrap_or(false);
+
+    if ux_node.is_none() && !has_uvue_file {
+        return "uniapp".to_string();
+    }
+
+    // 1. 最权威依据：manifest.json 的 uni-app-x.vapor 及 Vapor 专属字段
+    if let Some(ux) = ux_node {
+        if let Some(v) = ux.get("vapor") {
+            if let Some(b) = v.as_bool() {
+                return if b {
+                    "uniappx_vapor".to_string()
+                } else {
+                    "uniappx_vdom".to_string()
+                };
+            }
+            if let Some(s) = v.as_str() {
+                let s_low = s.trim().to_ascii_lowercase();
+                if s_low == "true" || s_low == "1" {
+                    return "uniappx_vapor".to_string();
+                }
+                if s_low == "false" || s_low == "0" {
+                    return "uniappx_vdom".to_string();
+                }
+            }
+        }
+        if ux.get("vapor-render-target").is_some()
+            || ux.get("vapor-default-script-lang").is_some()
+        {
+            return "uniappx_vapor".to_string();
+        }
+    }
+
+    // 2. 辅助线索：package.json 构建脚本中的 UNI_APP_X_VAPOR 环境变量
+    if let Some(scripts) = pkg_json
+        .and_then(|p| p.get("scripts"))
+        .and_then(|s| s.as_object())
+    {
+        let has_vapor_script = scripts.values().filter_map(|v| v.as_str()).any(|cmd| {
+            let up = cmd.to_ascii_uppercase();
+            up.contains("UNI_APP_X_VAPOR=TRUE") || up.contains("UNI_APP_X_VAPOR=1")
+        });
+        if has_vapor_script {
+            return "uniappx_vapor".to_string();
+        }
+    }
+
+    // 3. 辅助线索：unpackage/cache/vapor 缓存目录
+    let has_vapor_cache = rel_paths.iter().any(|(r, _)| {
+        let lower = r.to_ascii_lowercase();
+        lower.contains("unpackage/cache/vapor/")
+    }) || project_dir
+        .map(|d| d.join("unpackage").join("cache").join("vapor").exists())
+        .unwrap_or(false);
+    if has_vapor_cache {
+        return "uniappx_vapor".to_string();
+    }
+
+    // 4. 官方默认 vapor=false，即 VDOM 模式
+    "uniappx_vdom".to_string()
+}
+
+/// 根据已导入项目的物理目录/manifest.json 动态探测最新工程类型（支持历史 "uniappx" 升级与 manifest 切换）
+pub fn detect_project_kind_for_project(project: &ProjectConfig) -> Option<String> {
+    let project_dir = match &project.resource_source {
+        ResourceSource::ExportedDir { path } => PathBuf::from(path),
+        ResourceSource::HBuilderXProject { project_dir, .. }
+        | ResourceSource::CliViteProject { project_dir, .. } => PathBuf::from(project_dir),
+    };
+    let manifest_path = resolve_project_manifest_path(project);
+    let manifest = manifest_path.as_deref().and_then(read_jsonc_file);
+    let pkg_json = read_jsonc_file(&project_dir.join("package.json"));
+
+    if manifest.is_none()
+        && !project_dir.join("App.uvue").exists()
+        && !project_dir.join("src").join("App.uvue").exists()
+    {
+        return None;
+    }
+
+    Some(classify_project_kind(
+        manifest.as_ref(),
+        pkg_json.as_ref(),
+        &[],
+        Some(&project_dir),
+    ))
 }
 
 /// 定位当前项目对应的 manifest.json 物理路径
@@ -1945,5 +2044,55 @@ mod tests {
         assert!(updated.find("\"name\"").unwrap() < updated.find("\"appid\"").unwrap());
         assert!(updated.find("\"mp-weixin\"").unwrap() < updated.find("\"app-plus\"").unwrap());
         assert!(updated.contains("            \"Barcode\": {}"));
+    }
+
+    #[test]
+    fn test_classify_project_kind_uniapp_vdom_and_vapor() {
+        let normal = parse_jsonc_str(r#"{"name":"app","appid":"__UNI__1"}"#).unwrap();
+        assert_eq!(classify_project_kind(Some(&normal), None, &[], None), "uniapp");
+
+        let ux_default = parse_jsonc_str(r#"{"name":"ux","uni-app-x":{}}"#).unwrap();
+        assert_eq!(
+            classify_project_kind(Some(&ux_default), None, &[], None),
+            "uniappx_vdom"
+        );
+
+        let ux_vdom =
+            parse_jsonc_str(r#"{"name":"ux","uni-app-x":{"vapor":false}}"#).unwrap();
+        assert_eq!(
+            classify_project_kind(Some(&ux_vdom), None, &[], None),
+            "uniappx_vdom"
+        );
+
+        let ux_vapor =
+            parse_jsonc_str(r#"{"name":"ux","uni-app-x":{"vapor":true}}"#).unwrap();
+        assert_eq!(
+            classify_project_kind(Some(&ux_vapor), None, &[], None),
+            "uniappx_vapor"
+        );
+
+        let ux_vapor_target = parse_jsonc_str(
+            r#"{"name":"ux","uni-app-x":{"vapor-render-target":"bytecode"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_project_kind(Some(&ux_vapor_target), None, &[], None),
+            "uniappx_vapor"
+        );
+
+        let uvue_files = vec![("pages/index/index.uvue".to_string(), PathBuf::from("index.uvue"))];
+        assert_eq!(
+            classify_project_kind(None, None, &uvue_files, None),
+            "uniappx_vdom"
+        );
+
+        let vapor_pkg = parse_jsonc_str(
+            r#"{"scripts":{"build:app":"cross-env UNI_APP_X_VAPOR=true uni build -p app"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_project_kind(None, Some(&vapor_pkg), &uvue_files, None),
+            "uniappx_vapor"
+        );
     }
 }

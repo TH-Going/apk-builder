@@ -107,6 +107,28 @@ fn validate_dcloud_appkey(
     Ok(())
 }
 
+fn is_uniappx_kind(kind: &str) -> bool {
+    kind.starts_with("uniappx")
+}
+
+fn sdk_kind_matches_project(proj_kind: &str, sdk_kind: &str) -> bool {
+    match proj_kind {
+        "uniappx_vapor" => sdk_kind == "uniappx_vapor",
+        "uniappx_vdom" => sdk_kind == "uniappx_vdom",
+        "uniappx" => sdk_kind.starts_with("uniappx"),
+        _ => sdk_kind.is_empty() || sdk_kind == "uniapp",
+    }
+}
+
+fn project_kind_label(proj_kind: &str) -> &'static str {
+    match proj_kind {
+        "uniappx_vapor" => "uni-app x (Vapor 蒸汽模式)",
+        "uniappx_vdom" => "uni-app x (VDOM 模式)",
+        "uniappx" => "uni-app x",
+        _ => "传统 uni-app",
+    }
+}
+
 /// 执行构建前置预检
 pub fn preflight_check(state: &AppState, project_id: &str) -> AppResult<PreflightReport> {
     let settings = state.get_settings();
@@ -115,7 +137,7 @@ pub fn preflight_check(state: &AppState, project_id: &str) -> AppResult<Prefligh
 
     let mut items = Vec::new();
 
-    // 1. DCloud 离线 SDK Profile 检查（含 uni-app vs uni-app x 类型对齐校验）
+    // 1. DCloud 离线 SDK Profile 检查（含 uni-app / uni-app x Vapor / uni-app x VDOM 精准对齐校验）
     let sdk = settings
         .dcloud_sdks
         .iter()
@@ -123,20 +145,18 @@ pub fn preflight_check(state: &AppState, project_id: &str) -> AppResult<Prefligh
     let sdk_dir_ok = sdk
         .map(|s| PathBuf::from(&s.sdk_root).exists())
         .unwrap_or(false);
-    let is_uniappx_proj = proj.project_kind == "uniappx";
+    let is_uniappx_proj = is_uniappx_kind(&proj.project_kind);
     let sdk_kind_matches = sdk
-        .map(|s| {
-            let is_uniappx_sdk = s.sdk_kind.starts_with("uniappx");
-            is_uniappx_proj == is_uniappx_sdk
-        })
+        .map(|s| sdk_kind_matches_project(&proj.project_kind, &s.sdk_kind))
         .unwrap_or(false);
     let dcloud_sdk_ok = sdk.is_some() && sdk_dir_ok && sdk_kind_matches;
     items.push(PreflightCheckItem {
         key: "dcloud_sdk".to_string(),
-        title: if is_uniappx_proj {
-            "uni-app x 原生离线 SDK".to_string()
-        } else {
-            "DCloud 离线 SDK".to_string()
+        title: match proj.project_kind.as_str() {
+            "uniappx_vapor" => "uni-app x (Vapor) 原生离线 SDK".to_string(),
+            "uniappx_vdom" => "uni-app x (VDOM) 原生离线 SDK".to_string(),
+            "uniappx" => "uni-app x 原生离线 SDK".to_string(),
+            _ => "DCloud 离线 SDK".to_string(),
         },
         ok: dcloud_sdk_ok,
         level: if dcloud_sdk_ok { "ok" } else { "error" }.to_string(),
@@ -144,6 +164,14 @@ pub fn preflight_check(state: &AppState, project_id: &str) -> AppResult<Prefligh
             Some(s) if !sdk_dir_ok => format!(
                 "绑定的离线 SDK 目录不存在：{}，请重新导入。",
                 s.sdk_root
+            ),
+            Some(s) if !sdk_kind_matches && proj.project_kind == "uniappx_vapor" => format!(
+                "当前项目是 uni-app x (Vapor 蒸汽模式) 工程，不能使用「{}」。请前往「环境与 SDK」导入 uni-app x Vapor 原生 SDK 并在顶部切换绑定。",
+                s.label
+            ),
+            Some(s) if !sdk_kind_matches && proj.project_kind == "uniappx_vdom" => format!(
+                "当前项目是 uni-app x (VDOM 模式) 工程，不能使用「{}」。请前往「环境与 SDK」导入 uni-app x VDOM 原生 SDK 并在顶部切换绑定。",
+                s.label
             ),
             Some(s) if !sdk_kind_matches && is_uniappx_proj => format!(
                 "当前项目是 uni-app x 工程，不能使用传统 uni-app SDK（{}）。请前往「环境与 SDK」导入 uni-app x 原生 SDK（Vapor 或 VDOM 模式）并在顶部切换绑定。",
@@ -157,10 +185,11 @@ pub fn preflight_check(state: &AppState, project_id: &str) -> AppResult<Prefligh
                 "已绑定 {}（compileSdk {} / Gradle {}）",
                 s.label, s.default_compile_sdk, s.gradle_version
             ),
-            None => if is_uniappx_proj {
-                "尚未绑定 uni-app x 原生 SDK，请前往「环境与 SDK」下载并导入 uni-app x Android 原生 SDK（Vapor 或 VDOM）。".to_string()
-            } else {
-                "尚未绑定 DCloud 离线 SDK，请先前往「环境与 SDK」导入并在顶部选择。".to_string()
+            None => match proj.project_kind.as_str() {
+                "uniappx_vapor" => "尚未绑定 uni-app x (Vapor) 原生 SDK，请前往「环境与 SDK」下载并导入 Vapor 模式原生 SDK 并在顶部选择。".to_string(),
+                "uniappx_vdom" => "尚未绑定 uni-app x (VDOM) 原生 SDK，请前往「环境与 SDK」下载并导入 VDOM 模式原生 SDK 并在顶部选择。".to_string(),
+                "uniappx" => "尚未绑定 uni-app x 原生 SDK，请前往「环境与 SDK」下载并导入 uni-app x Android 原生 SDK（Vapor 或 VDOM）。".to_string(),
+                _ => "尚未绑定 DCloud 离线 SDK，请先前往「环境与 SDK」导入并在顶部选择。".to_string(),
             },
         },
         suggestion: None,
@@ -605,7 +634,20 @@ async fn execute_pipeline(
         }
 
         let is_uniappx_pipeline =
-            proj.project_kind == "uniappx" || sdk.sdk_kind.starts_with("uniappx");
+            is_uniappx_kind(&proj.project_kind) || sdk.sdk_kind.starts_with("uniappx");
+
+        if !sdk_kind_matches_project(&proj.project_kind, &sdk.sdk_kind) {
+            return Err(AppError::coded(
+                "SDK_KIND_MISMATCH",
+                format!(
+                    "当前项目是 {} 工程，无法使用离线 SDK「{}」打包",
+                    project_kind_label(&proj.project_kind),
+                    sdk.label
+                ),
+                Some("请前往「环境与 SDK」导入对应模式的离线 SDK 并在顶部切换绑定。".to_string()),
+                None,
+            ));
+        }
 
         let keystore_ready = !proj.signing.keystore_path.trim().is_empty()
             && PathBuf::from(&proj.signing.keystore_path).exists()
@@ -620,17 +662,6 @@ async fn execute_pipeline(
         let use_custom_signing = keystore_ready && signing_secret.is_some();
 
         if is_uniappx_pipeline {
-            if !sdk.sdk_kind.starts_with("uniappx") {
-                return Err(AppError::coded(
-                    "SDK_KIND_MISMATCH",
-                    format!(
-                        "当前项目是 uni-app x 工程，无法使用传统 uni-app 离线 SDK（{}）打包",
-                        sdk.label
-                    ),
-                    Some("请前往「环境与 SDK」导入官方 uni-app x Android 原生 SDK（Vapor 或 VDOM 模式）并在顶部切换。".to_string()),
-                    None,
-                ));
-            }
             let prepared_ux = uniappx_builder::prepare_uniappx_resources(
                 &proj,
                 &settings,

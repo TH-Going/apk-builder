@@ -91,7 +91,7 @@ pub struct ProjectConfig {
     pub id: String,
     pub display_name: String,
     pub sdk_profile_id: String,
-    /// 工程引擎类型："uniapp" | "uniappx"
+    /// 工程引擎类型："uniapp" | "uniappx_vapor" | "uniappx_vdom"（兼容历史 "uniappx"）
     #[serde(default = "default_project_kind")]
     pub project_kind: String,
 
