@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "apk-builder",
+  "version": "0.1.0",
+  "identifier": "com.thgoing.apk-builder",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:14280",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "apk-builder — DCloud 离线打包台",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/mise"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "resources": [
+      "resources/**/*"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ2ODhCMzE3QjBGNkU5QzIKUldUQzZmYXdGN09JUmo5QWdrdWFGQnpaczF1OGFwUXZZVW9VMUFuZGhEaWhkTXIwSGMvbzUzN2IK",
+      "endpoints": [
+        "https://github.com/TH-Going/apk-builder/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

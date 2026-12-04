@@ -1,0 +1,61 @@
+{
+  "id": "unipush2",
+  "name": "UniPush 2.0（含厂商通道）",
+  "category": "消息推送",
+  "tagColor": "purple",
+  "description": "集成个推 / UniPush 2.0 及华为、小米、OPPO、VIVO 厂商离线推送通道。",
+  "fields": [
+    {
+      "key": "GETUI_APPID",
+      "label": "个推 / UniPush AppID",
+      "fieldType": "string",
+      "required": true,
+      "placeholder": "请输入 UniPush AppID"
+    },
+    {
+      "key": "HUAWEI_APPID",
+      "label": "华为 AppID（可选）",
+      "fieldType": "string",
+      "required": false,
+      "placeholder": "选填，未填则不注入华为通道"
+    },
+    {
+      "key": "XIAOMI_APPID",
+      "label": "小米 AppID（可选）",
+      "fieldType": "string",
+      "required": false,
+      "placeholder": "选填"
+    }
+  ],
+  "sdkLibs": [
+    "aps-unipush-release.aar",
+    "aps-gtpush-release.aar"
+  ],
+  "gradle": {
+    "repositories": [],
+    "dependencies": [
+      "com.getui:gtsdk:3.3.7.0",
+      "com.getui:gtc-dcloud:3.2.16.0"
+    ],
+    "manifestPlaceholders": {
+      "GETUI_APPID": "{{GETUI_APPID}}"
+    }
+  },
+  "manifest": {
+    "permissions": [
+      "android.permission.POST_NOTIFICATIONS",
+      "android.permission.VIBRATE"
+    ],
+    "queriesPackages": [],
+    "applicationSnippets": []
+  },
+  "dcloudProperties": {
+    "features": [
+      { "name": "Push", "value": "io.dcloud.feature.aps.APSFeatureImpl" }
+    ],
+    "services": [
+      { "name": "push", "value": "io.dcloud.feature.aps.APSFeatureImpl" }
+    ]
+  },
+  "generatedSources": []
+}

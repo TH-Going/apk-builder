@@ -1,0 +1,43 @@
+{
+  "id": "alipay",
+  "name": "支付宝支付",
+  "category": "支付与登录",
+  "tagColor": "blue",
+  "description": "集成支付宝 App 支付 SDK，自动配置 AlipayResultActivity 及 Android 11+ 包可见性声明。",
+  "fields": [
+    {
+      "key": "ALIPAY_SCHEME",
+      "label": "URL Scheme（可选）",
+      "fieldType": "string",
+      "required": false,
+      "placeholder": "留空默认使用包名规则"
+    }
+  ],
+  "sdkLibs": [
+    "payment-alipay-release.aar"
+  ],
+  "gradle": {
+    "repositories": [],
+    "dependencies": [],
+    "manifestPlaceholders": {}
+  },
+  "manifest": {
+    "permissions": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "queriesPackages": [
+      "com.eg.android.AlipayGphone"
+    ],
+    "applicationSnippets": []
+  },
+  "dcloudProperties": {
+    "features": [
+      { "name": "Payment", "value": "io.dcloud.feature.payment.PaymentFeatureImpl" }
+    ],
+    "services": [
+      { "name": "payment", "value": "io.dcloud.feature.payment.PaymentFeatureImpl" }
+    ]
+  },
+  "generatedSources": []
+}

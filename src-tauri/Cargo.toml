@@ -1,0 +1,49 @@
+[package]
+name = "apk-builder"
+version = "0.1.0"
+description = "apk-builder — DCloud Android 离线打包桌面工具（Rust + Tauri v2 + MCP）"
+authors = ["TH-Going"]
+repository = "https://github.com/TH-Going/apk-builder.git"
+edition = "2021"
+
+[lib]
+name = "apk_builder_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
+url = "2"
+
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+axum = { version = "0.8", features = ["json"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+json_comments = "0.2"
+
+minijinja = "2"
+quick-xml = "0.37"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+walkdir = "2"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+anyhow = "1"
+keyring = { version = "3", features = ["windows-native"] }
+dirs = "6"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+base64 = "0.22"
+md5 = "0.7"

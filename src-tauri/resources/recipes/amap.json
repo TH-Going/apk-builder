@@ -1,0 +1,44 @@
+{
+  "id": "amap",
+  "name": "高德地图与定位",
+  "category": "地图与定位",
+  "tagColor": "cyan",
+  "description": "集成高德定位与地图渲染能力，自动注入定位权限与 com.amap.api.v2.apikey。",
+  "fields": [
+    {
+      "key": "AMAP_API_KEY",
+      "label": "高德 Android Key",
+      "fieldType": "string",
+      "required": true,
+      "placeholder": "请输入高德开放平台申请的 Key（需绑定 SHA1 与包名）"
+    }
+  ],
+  "sdkLibs": [
+    "aps-amap-release.aar",
+    "map-amap-release.aar"
+  ],
+  "gradle": {
+    "repositories": [],
+    "dependencies": [],
+    "manifestPlaceholders": {}
+  },
+  "manifest": {
+    "permissions": [
+      "android.permission.ACCESS_COARSE_LOCATION",
+      "android.permission.ACCESS_FINE_LOCATION",
+      "android.permission.ACCESS_WIFI_STATE"
+    ],
+    "queriesPackages": [],
+    "applicationSnippets": [
+      "<meta-data android:name=\"com.amap.api.v2.apikey\" android:value=\"{{AMAP_API_KEY}}\" />"
+    ]
+  },
+  "dcloudProperties": {
+    "features": [
+      { "name": "Geolocation", "value": "io.dcloud.js.geolocation.GeolocationFeatureImpl" },
+      { "name": "Maps", "value": "io.dcloud.js.map.amap.JsMapPluginImpl" }
+    ],
+    "services": []
+  },
+  "generatedSources": []
+}

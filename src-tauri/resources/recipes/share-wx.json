@@ -1,0 +1,40 @@
+{
+  "id": "share-wx",
+  "name": "社交分享（微信 / QQ）",
+  "category": "分享能力",
+  "tagColor": "orange",
+  "description": "支持微信好友/朋友圈及 QQ 分享，自动合并 ShareFeatureImpl 与包可见性。",
+  "fields": [
+    {
+      "key": "QQ_APPID",
+      "label": "QQ AppID（可选）",
+      "fieldType": "string",
+      "required": false,
+      "placeholder": "tencent110xxxxxxx"
+    }
+  ],
+  "sdkLibs": [
+    "share-weixin-release.aar",
+    "share-qq-release.aar"
+  ],
+  "gradle": {
+    "repositories": [],
+    "dependencies": [],
+    "manifestPlaceholders": {}
+  },
+  "manifest": {
+    "permissions": [],
+    "queriesPackages": [
+      "com.tencent.mm",
+      "com.tencent.mobileqq"
+    ],
+    "applicationSnippets": []
+  },
+  "dcloudProperties": {
+    "features": [
+      { "name": "Share", "value": "io.dcloud.share.ShareFeatureImpl" }
+    ],
+    "services": []
+  },
+  "generatedSources": []
+}

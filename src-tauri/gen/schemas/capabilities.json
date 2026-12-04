@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for apk-builder desktop window","local":true,"windows":["main"],"permissions":["core:default","dialog:default","dialog:allow-open","dialog:allow-save","opener:default","opener:allow-open-url","opener:allow-reveal-item-in-dir","updater:default","process:default"]}}

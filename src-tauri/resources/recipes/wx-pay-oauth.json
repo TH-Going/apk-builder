@@ -1,0 +1,69 @@
+{
+  "id": "wx-pay-oauth",
+  "name": "微信登录与支付",
+  "category": "支付与登录",
+  "tagColor": "green",
+  "description": "集成微信开放平台登录与微信支付，自动生成包名下的 wxapi 回调 Activity 及 Android 11+ queries 声明。",
+  "fields": [
+    {
+      "key": "WX_APPID",
+      "label": "微信 AppID",
+      "fieldType": "string",
+      "required": true,
+      "placeholder": "wx1234567890abcdef"
+    },
+    {
+      "key": "WX_SIGN_TIP",
+      "label": "签名校验提醒",
+      "fieldType": "readonly_info",
+      "required": false,
+      "placeholder": "微信开放平台需填写「签名证书」页提取的去冒号小写 MD5"
+    }
+  ],
+  "sdkLibs": [
+    "payment-weixin-release.aar",
+    "oauth-weixin-release.aar"
+  ],
+  "gradle": {
+    "repositories": [],
+    "dependencies": [
+      "com.tencent.mm.opensdk:wechat-sdk-android:+"
+    ],
+    "manifestPlaceholders": {
+      "WX_APPID": "{{WX_APPID}}"
+    }
+  },
+  "manifest": {
+    "permissions": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "queriesPackages": [
+      "com.tencent.mm"
+    ],
+    "applicationSnippets": [
+      "<meta-data android:name=\"WX_APPID\" android:value=\"{{WX_APPID}}\" />",
+      "<activity android:name=\"{{APPLICATION_ID}}.wxapi.WXPayEntryActivity\" android:exported=\"true\" android:launchMode=\"singleTop\" />",
+      "<activity android:name=\"{{APPLICATION_ID}}.wxapi.WXEntryActivity\" android:exported=\"true\" android:launchMode=\"singleTop\" />"
+    ]
+  },
+  "dcloudProperties": {
+    "features": [
+      { "name": "Payment", "value": "io.dcloud.feature.payment.PaymentFeatureImpl" },
+      { "name": "OAuth", "value": "io.dcloud.feature.oauth.OAuthFeatureImpl" }
+    ],
+    "services": [
+      { "name": "payment", "value": "io.dcloud.feature.payment.PaymentFeatureImpl" }
+    ]
+  },
+  "generatedSources": [
+    {
+      "targetSubpath": "wxapi/WXPayEntryActivity.java",
+      "content": "package {{APPLICATION_ID}}.wxapi;\n\nimport io.dcloud.feature.payment.weixin.AbsWXPayCallbackActivity;\n\npublic class WXPayEntryActivity extends AbsWXPayCallbackActivity {\n}\n"
+    },
+    {
+      "targetSubpath": "wxapi/WXEntryActivity.java",
+      "content": "package {{APPLICATION_ID}}.wxapi;\n\nimport io.dcloud.feature.oauth.weixin.AbsWXCallbackActivity;\n\npublic class WXEntryActivity extends AbsWXCallbackActivity {\n}\n"
+    }
+  ]
+}
