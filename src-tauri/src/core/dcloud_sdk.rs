@@ -223,13 +223,19 @@ pub fn inspect_dcloud_sdk(sdk_root: &Path) -> AppResult<DcloudSdkInspection> {
         missing_base_aars.is_empty() && has_assets_data
     };
 
+    let required_java = if sdk_kind == "uniappx_vapor" {
+        "temurin-21"
+    } else {
+        "temurin-17"
+    };
+
     let profile = DcloudSdkProfile {
         id: format!("{id_prefix}-{}", ver_str.replace('.', "")),
         label,
         sdk_root: sdk_root.to_string_lossy().to_string(),
         template_id: format!("hx-{ver_str}"),
         sdk_kind: sdk_kind.to_string(),
-        required_java: "temurin-17".to_string(),
+        required_java: required_java.to_string(),
         default_compile_sdk: compile_sdk,
         default_build_tools: build_tools.to_string(),
         gradle_version: gradle_ver.to_string(),

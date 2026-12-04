@@ -683,13 +683,14 @@ where
                 kt_src_dir = kt;
                 uni_modules_dir = mods;
             } else if let Some(compiler) =
-                uni_compiler::resolve_headless_compiler(settings, Some(runtime_envs))
+                uni_compiler::resolve_uniappx_compiler(settings, Some(runtime_envs))
             {
                 let stage_dir = workspace_dir.join(".uniappx-stage");
                 uni_compiler::compile_uniappx_headless(
                     &compiler,
                     &pdir,
                     &stage_dir,
+                    is_vapor,
                     runtime_envs,
                     &mut on_log,
                 )
@@ -1182,11 +1183,21 @@ where
                 .map(|d| format!("    implementation \"{d}\"\n"))
                 .collect();
 
+            let mod_kotlin_plugin = if is_vapor {
+                ""
+            } else {
+                "    id 'org.jetbrains.kotlin.android'\n"
+            };
+            let mod_kotlin_options = if is_vapor {
+                String::new()
+            } else {
+                "    kotlinOptions {\n        jvmTarget = \"1.8\"\n    }\n".to_string()
+            };
+
             let mod_gradle = format!(
                 r#"plugins {{
     id 'com.android.library'
-    id 'org.jetbrains.kotlin.android'
-    id 'io.dcloud.uts.kotlin'
+{mod_kotlin_plugin}    id 'io.dcloud.uts.kotlin'
 {vapor_auto_reg}}}
 
 android {{
@@ -1201,10 +1212,7 @@ android {{
         sourceCompatibility JavaVersion.{java_compat}
         targetCompatibility JavaVersion.{java_compat}
     }}
-    kotlinOptions {{
-        jvmTarget = "{jvm_target}"
-    }}
-}}
+{mod_kotlin_options}}}
 
 dependencies {{
     compileOnly fileTree(include: ['*.aar'], dir: '../app/libs')
@@ -1221,7 +1229,6 @@ dependencies {{
                 } else {
                     project.min_sdk
                 },
-                jvm_target = if is_vapor { "17" } else { "1.8" },
             );
             std::fs::write(mod_dir.join("build.gradle"), mod_gradle)?;
             uts_submodules.push(mod_dir_name);
@@ -1373,6 +1380,7 @@ include ':app'
             "androidx.tracing:tracing-ktx:1.3.0",
             "androidx.core:core-ktx:1.10.1",
             "androidx.appcompat:appcompat:1.6.1",
+            "androidx.activity:activity-ktx:1.13.0",
             "androidx.constraintlayout:constraintlayout:2.2.1",
             "androidx.exifinterface:exifinterface:1.3.6",
             "com.google.android.material:material:1.10.0",
@@ -1444,8 +1452,54 @@ include ':app'
     } else {
         ""
     };
+    let app_kotlin_plugin = if is_vapor {
+        ""
+    } else {
+        "    id 'org.jetbrains.kotlin.android'\n"
+    };
     let java_compat = if is_vapor { "VERSION_17" } else { "VERSION_1_8" };
-    let jvm_target = if is_vapor { "17" } else { "1.8" };
+    let app_kotlin_options = if is_vapor {
+        String::new()
+    } else {
+        "    kotlinOptions {\n        jvmTarget = \"1.8\"\n    }\n".to_string()
+    };
+    let android_resources_block = if is_vapor {
+        r#"    androidResources {
+        noCompress "uni-app-x-framework-vapor", "uni-app-x-framework-vapor-dev", "js"
+        ignoreAssetsPattern '!.svn:!.git:.*:!CVS:!thumbs.db:!picasa.ini:!*.scc:*~'
+    }
+
+"#
+    } else {
+        ""
+    };
+    let packaging_block = if is_vapor {
+        r#"    packagingOptions {
+        pickFirst 'lib/*/libstlport_shared.so'
+        pickFirst 'lib/*/libc++_shared.so'
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }"#
+    } else {
+        r#"    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }"#
+    };
+    let libs_dep_block = if is_vapor {
+        let runtime_aar = if uses_v8_icu && app_libs.join("app-runtime-withicu-release.aar").exists() {
+            "app-runtime-withicu-release.aar"
+        } else {
+            "app-runtime-release.aar"
+        };
+        format!(
+            "    implementation files('./libs/{runtime_aar}')\n    implementation fileTree(dir: './libs', include: ['*.jar', '*.aar'], exclude: ['app-runtime-release.aar', 'app-runtime-withicu-release.aar'])\n"
+        )
+    } else {
+        "    implementation fileTree(include: ['*.jar', '*.aar'], dir: './libs')\n".to_string()
+    };
     let min_sdk_effective = if is_vapor {
         project.min_sdk.max(23)
     } else {
@@ -1455,8 +1509,7 @@ include ':app'
     let app_build_gradle = format!(
         r#"plugins {{
     id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
-    id 'io.dcloud.uts.kotlin'
+{app_kotlin_plugin}    id 'io.dcloud.uts.kotlin'
 {vapor_auto_reg}}}
 
 android {{
@@ -1480,7 +1533,7 @@ android {{
         buildConfig true
     }}
 
-    aaptOptions {{
+{android_resources_block}    aaptOptions {{
         additionalParameters '--auto-add-overlay'
         ignoreAssetsPattern "!.svn:!.git:.*:!CVS:!thumbs.db:!picasa.ini:!*.scc:*~"
     }}
@@ -1490,20 +1543,13 @@ android {{
         abortOnError false
     }}
 
-    packagingOptions {{
-        jniLibs {{
-            useLegacyPackaging true
-        }}
-    }}
+{packaging_block}
 
 {signing_block}    compileOptions {{
         sourceCompatibility JavaVersion.{java_compat}
         targetCompatibility JavaVersion.{java_compat}
     }}
-    kotlinOptions {{
-        jvmTarget = "{jvm_target}"
-    }}
-
+{app_kotlin_options}
     buildTypes {{
         release {{
             minifyEnabled {minify}
@@ -1516,8 +1562,7 @@ android {{
 }}
 
 dependencies {{
-    implementation fileTree(include: ['*.jar', '*.aar'], dir: './libs')
-{uts_proj_deps}{deps_block}}}
+{libs_dep_block}{uts_proj_deps}{deps_block}}}
 "#,
         app_id = project.application_id.trim(),
         compile_sdk = project.compile_sdk,
@@ -1630,6 +1675,17 @@ dependencies {{
         </activity>"#
     };
 
+    let application_class = if is_vapor {
+        "io.dcloud.uniappxv.UniApplication"
+    } else {
+        "io.dcloud.uniapp.UniApplication"
+    };
+    let application_extra_attrs = if is_vapor {
+        "        android:theme=\"@style/Theme.AppCompat.DayNight\"\n        android:extractNativeLibs=\"false\"\n        tools:replace=\"android:allowBackup,android:theme,android:icon,android:label\""
+    } else {
+        "        android:allowClearUserData=\"true\""
+    };
+
     let manifest_xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1637,14 +1693,14 @@ dependencies {{
 
 {perms_xml}
     <application
-        android:name="io.dcloud.uniapp.UniApplication"
+        android:name="{application_class}"
         android:allowBackup="true"
-        android:allowClearUserData="true"
         android:icon="@drawable/icon"
         android:label="@string/app_name"
         android:largeHeap="true"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="true"
+{application_extra_attrs}>
 
         <meta-data
             android:name="DCLOUD_UNI_APPID"

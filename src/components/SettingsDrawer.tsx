@@ -210,6 +210,13 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     }
   };
 
+  const handlePickDataRoot = async () => {
+    const dir = await api.pickDirectory("选择缓存与数据目录（存放缓存与运行时）");
+    if (dir) {
+      setDraft((prev) => ({ ...prev, dataRoot: dir }));
+    }
+  };
+
   return (
     <>
       <Drawer
@@ -564,17 +571,21 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   <Space direction="vertical" style={{ width: "100%" }} size={12}>
                     <div>
                       <FieldLabel
-                        text="工具数据根目录"
-                        tip="存放项目工作区、运行时与 Gradle 缓存，建议非 C 盘"
+                        text="缓存与数据目录"
+                        tip="统一存放项目工作区、JDK/Node 运行时、Gradle 全局缓存、无头编译器等全部运行时数据；默认位于安装目录下的 cache 文件夹，仅支持通过选择更改"
                       />
-                      <Input
-                        size="small"
-                        className="mono"
-                        value={draft.dataRoot}
-                        onChange={(e) =>
-                          setDraft({ ...draft, dataRoot: e.target.value })
-                        }
-                      />
+                      <Space.Compact style={{ width: "100%" }}>
+                        <Input
+                          size="small"
+                          className="mono"
+                          readOnly
+                          value={draft.dataRoot}
+                          style={{ cursor: "default", background: "#f8fafc" }}
+                        />
+                        <Button size="small" onClick={handlePickDataRoot}>
+                          选择
+                        </Button>
+                      </Space.Compact>
                     </div>
                     <div>
                       <FieldLabel

@@ -131,13 +131,18 @@ fn default_concurrency() -> String {
 impl Default for GlobalSettings {
     fn default() -> Self {
         let root = default_data_root();
+        let _ = std::fs::create_dir_all(&root);
         let output = root.join("outputs");
+        // 若系统明确设置了已存在的 ANDROID_HOME / ANDROID_SDK_ROOT 则复用，否则统一放入安装目录 cache 下
         let detected_android = std::env::var("ANDROID_HOME")
             .or_else(|_| std::env::var("ANDROID_SDK_ROOT"))
-            .unwrap_or_else(|_| {
-                dirs::data_local_dir()
-                    .map(|p| p.join("Android").join("Sdk").to_string_lossy().to_string())
-                    .unwrap_or_else(|| root.join("runtime").join("android-sdk").to_string_lossy().to_string())
+            .ok()
+            .filter(|p| !p.trim().is_empty() && PathBuf::from(p).exists())
+            .unwrap_or_else(|| {
+                root.join("runtime")
+                    .join("android-sdk")
+                    .to_string_lossy()
+                    .to_string()
             });
 
         Self {
@@ -176,5 +181,13 @@ impl GlobalSettings {
 
     pub fn mise_root_dir(&self) -> PathBuf {
         self.data_root_path().join("runtime").join("mise")
+    }
+
+    pub fn gradle_user_home_dir(&self) -> PathBuf {
+        self.data_root_path().join("runtime").join("gradle-home")
+    }
+
+    pub fn android_user_home_dir(&self) -> PathBuf {
+        self.data_root_path().join("runtime").join("android-home")
     }
 }

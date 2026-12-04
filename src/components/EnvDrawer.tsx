@@ -36,8 +36,18 @@ const DCLOUD_DOWNLOAD_URL =
 const UNIAPPX_DOWNLOAD_URL =
   "https://doc.dcloud.net.cn/uni-app-x/native/download/android.html";
 
-export function isOptionalMiseTool(t: MiseToolStatus): boolean {
-  return t.name === "java" && t.version.includes("11");
+export function isOptionalMiseTool(
+  t: MiseToolStatus,
+  settings?: GlobalSettings | null
+): boolean {
+  if (t.name === "java" && t.version.includes("11")) return true;
+  if (t.name === "java" && t.version.includes("21")) {
+    const hasVaporSdk = Boolean(
+      settings?.dcloudSdks.some((s) => s.sdkKind === "uniappx_vapor")
+    );
+    return !hasVaporSdk;
+  }
+  return false;
 }
 
 export function isOptionalAndroidComp(c: AndroidComponentStatus): boolean {
@@ -52,7 +62,7 @@ export function computeEnvMissingCount(
   let count = 0;
   if (settings.mise.mode !== "manualPaths") {
     (envStatus.miseTools || []).forEach((t) => {
-      if (!isOptionalMiseTool(t) && t.status !== "installed") count++;
+      if (!isOptionalMiseTool(t, settings) && t.status !== "installed") count++;
     });
   }
   if (!envStatus.sdkmanagerPath) {
@@ -120,7 +130,7 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
     if (!envStatus) return list;
     if (settings.mise.mode !== "manualPaths") {
       (envStatus.miseTools || []).forEach((t) => {
-        if (!isOptionalMiseTool(t) && t.status !== "installed") {
+        if (!isOptionalMiseTool(t, settings) && t.status !== "installed") {
           list.push({
             type: "mise",
             id: `${t.name}@${t.version}`,
@@ -142,7 +152,7 @@ export const EnvDrawer: React.FC<EnvDrawerProps> = ({
       list.push({ type: "uni", id: "uni-compiler", label: "uni-app 无头编译器" });
     }
     return list;
-  }, [envStatus, settings.mise.mode]);
+  }, [envStatus, settings]);
 
   const handleRefresh = async () => {
     setChecking(true);

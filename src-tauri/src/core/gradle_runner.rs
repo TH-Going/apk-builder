@@ -15,13 +15,15 @@ pub fn diagnose_gradle_error(recent_lines: &[String]) -> BuildDiagnosis {
     let lower = joined.to_lowercase();
 
     if lower.contains("unsupported class file major version")
+        || lower.contains("class file version 65.0")
         || lower.contains("requires java 17")
+        || lower.contains("requires java 21")
         || lower.contains("android gradle plugin requires java")
     {
         return BuildDiagnosis {
             title: "JDK 版本与 Android Gradle 插件不兼容".to_string(),
-            reason: "当前 AGP 8.x/9.x 要求 JDK 17，但构建环境加载了不匹配的 JDK 版本。".to_string(),
-            suggestion: "请打开左下角「环境与 SDK」确认已安装 java@temurin-17，然后重试。".to_string(),
+            reason: "uni-app / VDOM (AGP 8.x) 需要 JDK 17，uni-app x 蒸汽模式 (AGP 9.x / Gradle 9.x) 需要 JDK 21。".to_string(),
+            suggestion: "请打开「系统设置 → 环境与 SDK」确认已安装 java@temurin-17 与 java@temurin-21 后重试。".to_string(),
         };
     }
 

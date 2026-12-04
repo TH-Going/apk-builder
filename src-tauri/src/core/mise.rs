@@ -116,7 +116,8 @@ pub async fn inspect_mise_tools(
     settings: &GlobalSettings,
 ) -> Vec<MiseToolStatus> {
     let default_catalog = vec![
-        ("java", "temurin-17", "SDK 4.81 / 4.29 (AGP 8.x 推荐)"),
+        ("java", "temurin-21", "uni-app x 蒸汽模式 (Gradle 9 / AGP 9)"),
+        ("java", "temurin-17", "uni-app / uni-app x VDOM (AGP 8.x 推荐)"),
         ("java", "temurin-11", "旧版 AGP 7.x 备用"),
         ("node", "20.18.0", "CLI / Vite 现代 uni-app 构建"),
         ("node", "18.20.4", "Vue2 CLI 历史项目兼容"),
@@ -262,7 +263,7 @@ pub async fn resolve_runtime_envs(
 ) -> AppResult<HashMap<String, String>> {
     let mut result_envs: HashMap<String, String> = std::env::vars().collect();
 
-    // 注入 Android SDK 环境变量
+    // 注入 Android SDK 与全局缓存目录（全部收口到工具数据根目录，不占用 C 盘）
     if !settings.android_sdk_dir.trim().is_empty() {
         result_envs.insert(
             "ANDROID_HOME".to_string(),
@@ -273,6 +274,27 @@ pub async fn resolve_runtime_envs(
             settings.android_sdk_dir.trim().to_string(),
         );
     }
+
+    let gradle_home = settings.gradle_user_home_dir();
+    let _ = ensure_dir(&gradle_home);
+    result_envs.insert(
+        "GRADLE_USER_HOME".to_string(),
+        gradle_home.to_string_lossy().to_string(),
+    );
+
+    let android_user_home = settings.android_user_home_dir();
+    let _ = ensure_dir(&android_user_home);
+    result_envs.insert(
+        "ANDROID_USER_HOME".to_string(),
+        android_user_home.to_string_lossy().to_string(),
+    );
+
+    let npm_cache = settings.data_root_path().join("runtime").join("npm-cache");
+    let _ = ensure_dir(&npm_cache);
+    result_envs.insert(
+        "npm_config_cache".to_string(),
+        npm_cache.to_string_lossy().to_string(),
+    );
 
     // 透传代理
     if !settings.network.http_proxy.trim().is_empty() {

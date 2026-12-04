@@ -565,10 +565,17 @@ async fn execute_pipeline(
             _ => (None, None),
         };
 
+        // 蒸汽模式（AGP 9 / Gradle 9）强制使用 JDK 21，避免旧配置残留 temurin-17 导致 class file 65.0 报错
+        let effective_java = if sdk.sdk_kind == "uniappx_vapor" {
+            "temurin-21"
+        } else {
+            sdk.required_java.as_str()
+        };
+
         let runtime_envs = mise::resolve_runtime_envs(
             &settings,
             &workspace_dir,
-            &sdk.required_java,
+            effective_java,
             node_ver,
             pnpm_ver,
         )
@@ -576,7 +583,8 @@ async fn execute_pipeline(
         push_log(
             "info",
             format!(
-                "  环境注入完成: JAVA_HOME={} | ANDROID_HOME={}",
+                "  环境注入完成: JDK({})={} | ANDROID_HOME={} | GRADLE_USER_HOME={}",
+                effective_java,
                 runtime_envs
                     .get("JAVA_HOME")
                     .map(|s| s.as_str())
@@ -584,7 +592,11 @@ async fn execute_pipeline(
                 runtime_envs
                     .get("ANDROID_HOME")
                     .map(|s| s.as_str())
-                    .unwrap_or("(未设置)")
+                    .unwrap_or("(未设置)"),
+                runtime_envs
+                    .get("GRADLE_USER_HOME")
+                    .map(|s| s.as_str())
+                    .unwrap_or("(系统默认)")
             ),
         );
 

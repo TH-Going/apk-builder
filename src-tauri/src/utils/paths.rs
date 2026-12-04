@@ -28,20 +28,51 @@ pub fn settings_file_path() -> PathBuf {
     target
 }
 
-/// 默认数据根目录（若已有旧数据目录 D:\AndroidBundlerData 则沿用，否则使用 D:\apk-builder-data）
+fn is_dev_target_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_lowercase();
+    lower.contains("\\target\\debug")
+        || lower.contains("\\target\\release")
+        || lower.contains("/target/debug")
+        || lower.contains("/target/release")
+}
+
+fn try_prepare_writable_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".apk_builder_write_probe");
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+/// 默认数据根目录：优先使用应用安装目录根目录下的 `cache` 文件夹（如 D:\App\apk-builder\cache），
+/// 若处于开发态或安装目录受权限限制不可写，则自动回落至用户数据目录。
 pub fn default_data_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(install_dir) = exe.parent() {
+            if !is_dev_target_dir(install_dir) {
+                let install_cache = install_dir.join("cache");
+                if try_prepare_writable_dir(&install_cache) {
+                    return install_cache;
+                }
+            }
+        }
+    }
+
     let legacy_d = Path::new("D:\\AndroidBundlerData");
     if legacy_d.exists() {
         return legacy_d.to_path_buf();
     }
-    let d_drive = Path::new("D:\\");
-    if d_drive.exists() {
-        PathBuf::from("D:\\apk-builder-data")
-    } else if let Some(home) = dirs::home_dir() {
-        home.join("apk-builder-data")
-    } else {
-        PathBuf::from("./apk-builder-data")
+    if let Some(local) = dirs::data_local_dir() {
+        let fallback = local.join("apk-builder").join("cache");
+        let _ = fs::create_dir_all(&fallback);
+        return fallback;
     }
+    PathBuf::from("./cache")
 }
 
 pub fn ensure_dir(path: &Path) -> AppResult<()> {

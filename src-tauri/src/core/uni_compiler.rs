@@ -140,6 +140,37 @@ pub fn resolve_headless_compiler(
     None
 }
 
+/// 定位 uni-app x 无头编译器：优先本机 HBuilderX（支持最新 5.38 / Vapor 蒸汽模式），再回落独立托管编译器
+pub fn resolve_uniappx_compiler(
+    settings: &GlobalSettings,
+    runtime_envs: Option<&HashMap<String, String>>,
+) -> Option<ResolvedUniCompiler> {
+    // 1. 优先本机 HBuilderX 内置 uniapp-cli-vite（确保支持最新 uni-app x / Vapor 蒸汽模式）
+    if let Some(hx_root) = detect_local_hbuilderx_root(settings) {
+        let cli_dir = hx_root.join("plugins").join("uniapp-cli-vite");
+        let uni_js = cli_dir
+            .join("node_modules")
+            .join("@dcloudio")
+            .join("vite-plugin-uni")
+            .join("bin")
+            .join("uni.js");
+        if uni_js.exists() {
+            if let Some(node) = find_node_exe(Some(&hx_root), runtime_envs) {
+                return Some(ResolvedUniCompiler {
+                    source_label: "本机 HBuilderX 无头编译器（免开窗口）".to_string(),
+                    compiler_dir: cli_dir,
+                    uni_bin_js: uni_js,
+                    node_exe: node,
+                    hx_app_root: Some(hx_root),
+                });
+            }
+        }
+    }
+
+    // 2. 回落至常规无头编译器解析
+    resolve_headless_compiler(settings, runtime_envs)
+}
+
 fn find_node_exe(
     hx_root: Option<&Path>,
     runtime_envs: Option<&HashMap<String, String>>,
@@ -366,11 +397,12 @@ where
     Ok(())
 }
 
-/// 纯无头调用 uni-app x 编译器构建 Android 产物（输出到 output_dir，同时保留缓存中的 Kotlin 源码）
+/// 纯无头调用 uni-app x 编译器构建 Android 产物（同时支持 Vapor 蒸汽模式与 VDOM 模式）
 pub async fn compile_uniappx_headless<F>(
     compiler: &ResolvedUniCompiler,
     project_dir: &Path,
     output_dir: &Path,
+    is_vapor: bool,
     runtime_envs: &HashMap<String, String>,
     mut on_log: F,
 ) -> AppResult<()>
@@ -391,10 +423,19 @@ where
         "UNI_OUTPUT_DIR".to_string(),
         output_dir.to_string_lossy().to_string(),
     );
-    envs.insert("UNI_PLATFORM".to_string(), "app-android".to_string());
+    envs.insert(
+        "UNI_PLATFORM".to_string(),
+        if is_vapor { "app" } else { "app-android" }.to_string(),
+    );
     envs.insert("UNI_APP_PLATFORM".to_string(), "android".to_string());
     envs.insert("UNI_UTS_PLATFORM".to_string(), "app-android".to_string());
     envs.insert("UNI_APP_X".to_string(), "true".to_string());
+    if is_vapor {
+        envs.insert("UNI_APP_X_VAPOR".to_string(), "true".to_string());
+    } else {
+        envs.remove("UNI_APP_X_VAPOR");
+        envs.remove("UNI_APP_X_DOM2");
+    }
     envs.insert("NODE_ENV".to_string(), "production".to_string());
     envs.insert(
         "UNI_CLI_CONTEXT".to_string(),
@@ -404,11 +445,13 @@ where
         envs.insert("HX_APP_ROOT".to_string(), hx.to_string_lossy().to_string());
     }
 
+    let platform_arg = if is_vapor { "app" } else { "app-android" };
     on_log(
         "info",
         format!(
-            "  使用{}无头编译 uni-app x (app-android) 源码: {}",
+            "  使用{}无头编译 uni-app x ({}) 源码: {}",
             compiler.source_label,
+            if is_vapor { "Vapor 蒸汽模式" } else { "VDOM 模式" },
             project_dir.display()
         ),
     );
@@ -418,7 +461,7 @@ where
         compiler.uni_bin_js.to_string_lossy().as_ref(),
         "build",
         "-p",
-        "app-android",
+        platform_arg,
     ])
     .current_dir(&compiler.compiler_dir)
     .envs(&envs)
