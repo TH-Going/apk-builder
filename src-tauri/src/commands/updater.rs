@@ -172,6 +172,7 @@ pub async fn updater_install(
     let pct_for_chunk = last_emitted_pct.clone();
     let time_for_chunk = last_emitted_at.clone();
     let app_for_finish = app.clone();
+    let gradle_home_for_finish = state.get_settings().gradle_user_home_dir();
 
     update
         .download_and_install(
@@ -217,6 +218,10 @@ pub async fn updater_install(
                 );
             },
             move || {
+                let _ = crate::utils::process::kill_owned_gradle_kotlin_daemons_sync(
+                    &gradle_home_for_finish,
+                    None,
+                );
                 let _ = app_for_finish.emit(
                     "updater:progress",
                     UpdateProgressPayload {

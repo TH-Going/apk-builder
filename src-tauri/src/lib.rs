@@ -12,6 +12,19 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
+static APP_EXIT_CLEANED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn cleanup_on_app_exit(app: &AppHandle) {
+    if APP_EXIT_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(st) = app.try_state::<AppState>() {
+        st.cleanup_background_processes_sync();
+        mcp::server::stop_mcp_server(&st);
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -33,11 +46,10 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => show_main_window(app),
             "tray_quit" => {
-                if let Some(st) = app.try_state::<AppState>() {
-                    // 退出前清理全部运行中的构建子进程树（Gradle/Java/Node），防止孤儿进程锁住目录
-                    st.cancel_all_active_builds_sync();
-                    mcp::server::stop_mcp_server(&st);
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
                 }
+                cleanup_on_app_exit(app);
                 app.exit(0);
             }
             _ => {}
@@ -201,8 +213,13 @@ pub fn run() {
             commands::updater::updater_check,
             commands::updater::updater_install,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running apk-builder");
+        .build(tauri::generate_context!())
+        .expect("error while building apk-builder")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                cleanup_on_app_exit(app_handle);
+            }
+        });
 }
 
 #[cfg(test)]

@@ -224,6 +224,7 @@ export default function App() {
   projectsRef.current = projects;
   const settingsRef = useRef<GlobalSettings | null>(settings);
   settingsRef.current = settings;
+  const cleaningWorkspaceRef = useRef(false);
 
   const activeBuildSnapshot = useMemo(() => {
     if (!activeProject) return null;
@@ -674,12 +675,28 @@ export default function App() {
 
   const handleCleanActiveWorkspace = useCallback(async () => {
     const cur = activeProjectRef.current;
-    if (!cur) return;
+    if (!cur || cleaningWorkspaceRef.current) return;
+    cleaningWorkspaceRef.current = true;
+    const msgKey = "clean-workspace";
+    message.loading({
+      key: msgKey,
+      content: "正在停止 Gradle 守护进程并清理工作区缓存...",
+      duration: 0,
+    });
     try {
       await api.cleanWorkspace(cur.id);
-      message.success("已清理当前项目的 Gradle 缓存");
+      message.success({
+        key: msgKey,
+        content: "已清理当前项目的 Gradle 工作区缓存",
+      });
     } catch (err) {
-      message.error(formatError(err));
+      message.error({
+        key: msgKey,
+        content: formatError(err),
+        duration: 6,
+      });
+    } finally {
+      cleaningWorkspaceRef.current = false;
     }
   }, []);
 

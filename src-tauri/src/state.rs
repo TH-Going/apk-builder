@@ -138,6 +138,24 @@ impl AppState {
             .any(|t| t.snapshot.status == "running")
     }
 
+    /// 指定项目是否存在正在进行的构建任务
+    pub fn has_running_build_for_project(&self, project_id: &str) -> bool {
+        self.builds
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| t.snapshot.status == "running" && t.snapshot.project_id == project_id)
+    }
+
+    /// 除指定项目外是否存在其他正在进行的构建任务
+    pub fn has_other_running_build(&self, project_id: &str) -> bool {
+        self.builds
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| t.snapshot.status == "running" && t.snapshot.project_id != project_id)
+    }
+
     /// 同步中止全部运行中的构建任务并清理子进程树（托盘退出时调用，防止孤儿进程锁目录）
     pub fn cancel_all_active_builds_sync(&self) {
         let pids: Vec<u32> = {
@@ -156,5 +174,12 @@ impl AppState {
         for pid in pids {
             kill_process_tree_sync(pid);
         }
+    }
+
+    /// 彻底退出应用时的同步清理：中止运行中构建，并精准结束本工具托管的常驻 Gradle / Kotlin Daemon
+    pub fn cleanup_background_processes_sync(&self) {
+        self.cancel_all_active_builds_sync();
+        let gradle_home = self.get_settings().gradle_user_home_dir();
+        let _ = crate::utils::process::kill_owned_gradle_kotlin_daemons_sync(&gradle_home, None);
     }
 }

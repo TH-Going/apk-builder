@@ -8,10 +8,28 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+/// 判断 Gradle 错误日志是否由输出目录/文件被进程锁定引起
+pub fn is_gradle_dir_lock_log(recent_lines: &[String]) -> bool {
+    let lower = recent_lines.join("\n").to_lowercase();
+    lower.contains("unable to delete directory")
+        || lower.contains("unable to delete file")
+        || lower.contains("failed to delete some children")
+        || lower.contains("being used by another process")
+        || lower.contains("另一个程序正在使用此文件")
+}
+
 /// 根据 Gradle 错误日志匹配中文智能诊断建议
 pub fn diagnose_gradle_error(recent_lines: &[String]) -> BuildDiagnosis {
     let joined = recent_lines.join("\n");
     let lower = joined.to_lowercase();
+
+    if is_gradle_dir_lock_log(recent_lines) {
+        return BuildDiagnosis {
+            title: "Gradle 输出目录被旧守护进程或外部程序锁定".to_string(),
+            reason: "旧版 Gradle / Kotlin 守护进程（例如切换 JDK 后残留的后台进程）仍持有 app/build 下的文件句柄，导致当前构建无法清理输出目录。".to_string(),
+            suggestion: "可点击下方「清理 Gradle 缓存」（会自动停止残留守护进程）后重新打包；若仍提示占用，请检查是否打开了工作区目录。".to_string(),
+        };
+    }
 
     if lower.contains("unsupported class file major version")
         || lower.contains("class file version 65.0")
@@ -202,8 +220,13 @@ where
     if !status.success() {
         let recent_vec: Vec<String> = recent_errors.into_iter().collect();
         let diag = diagnose_gradle_error(&recent_vec);
+        let err_code = if is_gradle_dir_lock_log(&recent_vec) {
+            "GRADLE_DIR_LOCKED"
+        } else {
+            "GRADLE_BUILD_FAILED"
+        };
         return Err(AppError::coded(
-            "GRADLE_BUILD_FAILED",
+            err_code,
             format!("Gradle 编译失败（退出码 {:?}）: {}", status.code(), diag.title),
             Some(diag.suggestion),
             Some(diag.reason),
@@ -244,5 +267,27 @@ pub async fn warmup_gradle_daemon(
     {
         Ok(status) => status.success(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_gradle_dir_lock_log_and_diagnosis() {
+        let lines = vec![
+            "> Task :app:mergeDexRelease FAILED".to_string(),
+            "Execution failed for task ':app:mergeDexRelease'.".to_string(),
+            "> Unable to delete directory 'D:\\AndroidBundlerData\\workspaces\\proj-1\\app\\build\\intermediates\\dex\\release\\mergeDexRelease'".to_string(),
+            "    Failed to delete some children. This might happen because a process has files open or has its working directory set in the target directory.".to_string(),
+        ];
+        assert!(is_gradle_dir_lock_log(&lines));
+        let diag = diagnose_gradle_error(&lines);
+        assert!(diag.title.contains("锁定"));
+        assert!(diag.suggestion.contains("清理 Gradle 缓存"));
+
+        let unrelated = vec!["Execution failed for task ':app:compileReleaseKotlin'.".to_string()];
+        assert!(!is_gradle_dir_lock_log(&unrelated));
     }
 }

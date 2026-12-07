@@ -1,6 +1,6 @@
 [package]
 name = "apk-builder"
-version = "0.1.4"
+version = "0.1.5"
 description = "apk-builder — DCloud Android 离线打包桌面工具（Rust + Tauri v2 + MCP）"
 authors = ["TH-Going"]
 repository = "https://github.com/TH-Going/apk-builder.git"

@@ -11,7 +11,10 @@ use crate::models::project::ResourceSource;
 use crate::services::{project_service, recipe_service};
 use crate::state::{now_epoch_ms, ActiveBuildTask, AppState, MAX_IN_MEMORY_LOG_LINES};
 use crate::utils::paths::{ensure_dir, read_json_file, write_json_file};
-use crate::utils::process::{kill_process_tree, reveal_in_explorer};
+use crate::utils::process::{
+    kill_owned_gradle_kotlin_daemons_sync, kill_process_tree,
+    parse_gradle_version_from_wrapper_props, reveal_in_explorer, stop_gradle_daemons_sync,
+};
 use chrono::Local;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
@@ -1062,7 +1065,7 @@ async fn execute_pipeline(
             "assembleRelease"
         };
 
-        gradle_runner::run_gradle_build(
+        let first_gradle_res = gradle_runner::run_gradle_build(
             &workspace_dir,
             task_name,
             &runtime_envs,
@@ -1073,7 +1076,57 @@ async fn execute_pipeline(
             |lvl, msg| push_log(lvl, msg),
             |pct, sub_stage| set_stage(3, sub_stage, pct),
         )
-        .await?;
+        .await;
+
+        if let Err(ref err) = first_gradle_res {
+            if err.to_payload().code == "GRADLE_DIR_LOCKED"
+                && !cancel_token.is_cancelled()
+                && !state.has_other_running_build(&proj.id)
+            {
+                push_log(
+                    "warn",
+                    "  检测到构建输出目录被残留 Gradle/Kotlin 守护进程锁定，正在自动停止旧守护进程并重试编译（1/1）...".to_string(),
+                );
+                let ws_cleanup = workspace_dir.clone();
+                let gradle_home_cleanup = settings.gradle_user_home_dir();
+                let java_home_cleanup = runtime_envs.get("JAVA_HOME").map(PathBuf::from);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let pref_ver = parse_gradle_version_from_wrapper_props(&ws_cleanup);
+                    stop_gradle_daemons_sync(
+                        &ws_cleanup,
+                        &gradle_home_cleanup,
+                        java_home_cleanup.as_deref(),
+                        pref_ver.as_deref(),
+                    );
+                    let _ = kill_owned_gradle_kotlin_daemons_sync(
+                        &gradle_home_cleanup,
+                        Some(&ws_cleanup),
+                    );
+                })
+                .await;
+
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                if cancel_token.is_cancelled() {
+                    return Err(AppError::coded("BUILD_CANCELLED", "构建已中止", None, None));
+                }
+
+                set_stage(3, "Gradle 编译签名", 70);
+                gradle_runner::run_gradle_build(
+                    &workspace_dir,
+                    task_name,
+                    &runtime_envs,
+                    signing_secret.as_ref(),
+                    settings.redact_logs,
+                    cancel_token.clone(),
+                    child_pid.clone(),
+                    |lvl, msg| push_log(lvl, msg),
+                    |pct, sub_stage| set_stage(3, sub_stage, pct),
+                )
+                .await?;
+            } else {
+                first_gradle_res?;
+            }
+        }
 
         // ========== Stage 5: 产物归档交付 ==========
         set_stage(4, "产物归档交付", 95);

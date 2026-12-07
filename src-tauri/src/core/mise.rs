@@ -686,6 +686,62 @@ pub async fn resolve_runtime_envs(
     Ok(result_envs)
 }
 
+/// 同步解析可用的 JAVA_HOME（用于在无构建上下文时执行 `gradle --stop` 等维护命令）
+pub fn resolve_any_java_home_sync(
+    settings: &GlobalSettings,
+    preferred_java: Option<&str>,
+) -> Option<PathBuf> {
+    if settings.mise.mode == RuntimeMode::ManualPaths {
+        if let Some(ref jh) = settings.mise.manual_java_home {
+            let trimmed = jh.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    } else {
+        let installed_map = scan_mise_installs_dir(settings);
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(pref) = preferred_java.map(str::trim).filter(|s| !s.is_empty()) {
+            candidates.push(pref);
+        }
+        candidates.extend(["temurin-21", "temurin-17", "temurin-11"]);
+
+        for req in candidates {
+            if let Some((_, install_dir)) = match_installed_tool(&installed_map, "java", req) {
+                if let Some(jh) = resolve_java_home_in_install(&install_dir) {
+                    return Some(jh);
+                }
+            }
+        }
+
+        let mut any_java: Vec<_> = installed_map
+            .iter()
+            .filter(|(k, _)| k.starts_with("java@"))
+            .map(|(_, v)| v)
+            .collect();
+        any_java.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, install_dir) in any_java {
+            if let Some(jh) = resolve_java_home_in_install(install_dir) {
+                return Some(jh);
+            }
+        }
+    }
+
+    if let Ok(env_jh) = std::env::var("JAVA_HOME") {
+        let trimmed = env_jh.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn prepend_path(envs: &mut HashMap<String, String>, extras: &[PathBuf]) {
     let existing = envs
         .iter()
