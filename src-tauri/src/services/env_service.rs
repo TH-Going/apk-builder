@@ -1,6 +1,6 @@
-use crate::core::{android_sdk, dcloud_sdk, mise, uni_compiler};
+use crate::core::{android_sdk, dcloud_sdk, defender, mise, uni_compiler};
 use crate::error::{AppError, AppResult};
-use crate::models::env::{DcloudSdkInspection, EnvStatusReport};
+use crate::models::env::{DefenderExclusionStatus, DcloudSdkInspection, EnvStatusReport};
 use crate::models::settings::{DcloudSdkProfile, GlobalSettings};
 use crate::state::AppState;
 use serde::Serialize;
@@ -66,22 +66,59 @@ pub async fn bootstrap_android_sdk(
 pub async fn check_env_status(state: &AppState) -> AppResult<EnvStatusReport> {
     let settings = state.get_settings();
     let mise_bin = mise::resolve_mise_binary(&settings);
-    let mise_version = match mise_bin.as_deref() {
-        Some(bin) => mise::get_mise_version(bin, &settings)
+
+    let settings_for_ver = settings.clone();
+    let settings_for_tools = settings.clone();
+    let settings_for_android = settings.clone();
+    let settings_for_compiler = settings.clone();
+    let data_root_for_defender = settings.data_root_path();
+    let mise_bin_for_ver = mise_bin.clone();
+    let mise_bin_for_tools = mise_bin.clone();
+
+    // 全部探测项并行执行（纯 Rust 直扫 mise installs + 缓存版本 + 缓存 HBuilderX 路径 + Defender 排除检测）
+    let (mise_version, mise_tools, android_res, compiler, defender_status) = tokio::join!(
+        async move {
+            match mise_bin_for_ver.as_deref() {
+                Some(bin) => mise::get_mise_version(bin, &settings_for_ver)
+                    .await
+                    .unwrap_or_else(|| "已发现".to_string()),
+                None => "按需自动下载".to_string(),
+            }
+        },
+        async move {
+            mise::inspect_mise_tools(mise_bin_for_tools.as_deref(), &settings_for_tools).await
+        },
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let android_dir = PathBuf::from(&settings_for_android.android_sdk_dir);
+                let (valid, comps) = android_sdk::inspect_android_components(&android_dir);
+                let sm = android_sdk::find_sdkmanager(&android_dir)
+                    .map(|p| p.to_string_lossy().to_string());
+                (valid, comps, sm)
+            })
             .await
-            .unwrap_or_else(|| "已发现".to_string()),
-        None => "未安装".to_string(),
-    };
-    let mise_tools = mise::inspect_mise_tools(mise_bin.as_deref(), &settings).await;
+            .unwrap_or_else(|_| (false, Vec::new(), None))
+        },
+        async move {
+            tokio::task::spawn_blocking(move || {
+                uni_compiler::resolve_headless_compiler(&settings_for_compiler, None)
+            })
+            .await
+            .ok()
+            .flatten()
+        },
+        async move {
+            tokio::task::spawn_blocking(move || {
+                defender::check_data_root_exclusion(&data_root_for_defender)
+            })
+            .await
+            .ok()
+        }
+    );
 
-    let android_dir = PathBuf::from(&settings.android_sdk_dir);
-    let (android_valid, android_components) = android_sdk::inspect_android_components(&android_dir);
-    let sdkmanager_path = android_sdk::find_sdkmanager(&android_dir)
-        .map(|p| p.to_string_lossy().to_string());
-
+    let (android_valid, android_components, sdkmanager_path) = android_res;
     let hbx_valid = !settings.hbuilderx_cli_path.trim().is_empty()
         && PathBuf::from(&settings.hbuilderx_cli_path).exists();
-    let compiler = uni_compiler::resolve_headless_compiler(&settings, None);
 
     Ok(EnvStatusReport {
         mise_available: mise_bin.is_some(),
@@ -105,7 +142,20 @@ pub async fn check_env_status(state: &AppState) -> AppResult<EnvStatusReport> {
             .map(|c| c.source_label.clone())
             .unwrap_or_else(|| "未就绪（点击右侧一键安装独立编译器）".to_string()),
         uni_compiler_path: compiler.map(|c| c.compiler_dir.to_string_lossy().to_string()),
+        defender_status,
     })
+}
+
+pub async fn add_defender_exclusion(state: &AppState) -> AppResult<DefenderExclusionStatus> {
+    let data_root = state.get_settings().data_root_path();
+    let status = tokio::task::spawn_blocking(move || {
+        defender::request_add_defender_exclusion(&data_root)
+    })
+    .await
+    .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))??;
+
+    state.emit_state_synced("env", None);
+    Ok(status)
 }
 
 pub async fn install_uni_compiler(state: &AppState) -> AppResult<String> {

@@ -1,6 +1,6 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::build::{
-    BuildHistoryItem, BuildLogsPage, BuildStatusSnapshot, PreflightReport,
+    BuildHistoryItem, BuildLogsPage, BuildStatusSnapshot, DeleteHistoryResult, PreflightReport,
 };
 use crate::services::build_orchestrator;
 use crate::state::AppState;
@@ -8,11 +8,14 @@ use crate::utils::process::reveal_in_explorer;
 use tauri::State;
 
 #[tauri::command]
-pub fn build_preflight_check(
+pub async fn build_preflight_check(
     state: State<'_, AppState>,
     project_id: String,
 ) -> AppResult<PreflightReport> {
-    build_orchestrator::preflight_check(&state, &project_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || build_orchestrator::preflight_check(&st, &project_id))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
@@ -20,7 +23,10 @@ pub async fn build_start(
     state: State<'_, AppState>,
     project_id: String,
 ) -> AppResult<BuildStatusSnapshot> {
-    build_orchestrator::start_build(&state, &project_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || build_orchestrator::start_build(&st, &project_id))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
@@ -37,6 +43,13 @@ pub fn build_get_status(
     build_id: Option<String>,
 ) -> AppResult<Option<BuildStatusSnapshot>> {
     build_orchestrator::get_build_status(&state, build_id.as_deref())
+}
+
+#[tauri::command]
+pub fn build_list_snapshots(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<BuildStatusSnapshot>> {
+    build_orchestrator::list_build_snapshots(&state)
 }
 
 #[tauri::command]
@@ -57,11 +70,28 @@ pub fn build_read_logs(
 }
 
 #[tauri::command]
-pub fn build_get_history(
+pub async fn build_get_history(
     state: State<'_, AppState>,
     project_id: Option<String>,
 ) -> AppResult<Vec<BuildHistoryItem>> {
-    build_orchestrator::get_history(&state, project_id.as_deref())
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || build_orchestrator::get_history(&st, project_id.as_deref()))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
+}
+
+#[tauri::command]
+pub async fn build_delete_history(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    delete_files: bool,
+) -> AppResult<DeleteHistoryResult> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        build_orchestrator::delete_history_items(&st, &ids, delete_files)
+    })
+    .await
+    .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]

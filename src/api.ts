@@ -7,6 +7,8 @@ import type {
   BuildHistoryItem,
   BuildStatusSnapshot,
   DcloudSdkProfile,
+  DefenderExclusionStatus,
+  DeleteHistoryResult,
   EnvStatusReport,
   GlobalSettings,
   KeystoreInspectResult,
@@ -58,6 +60,8 @@ export const api = {
     invoke<DcloudSdkProfile>("env_register_dcloud_sdk", { sdkRoot }),
   removeDcloudSdk: (sdkId: string) =>
     invoke<void>("env_remove_dcloud_sdk", { sdkId }),
+  addDefenderExclusion: () =>
+    invoke<DefenderExclusionStatus>("env_add_defender_exclusion"),
 
   // 项目管理
   listProjects: () => invoke<ProjectConfig[]>("project_list"),
@@ -126,9 +130,16 @@ export const api = {
     invoke<BuildStatusSnapshot | null>("build_get_status", {
       buildId: buildId ?? null,
     }),
+  listBuildSnapshots: () =>
+    invoke<BuildStatusSnapshot[]>("build_list_snapshots"),
   getHistory: (projectId?: string) =>
     invoke<BuildHistoryItem[]>("build_get_history", {
       projectId: projectId ?? null,
+    }),
+  deleteHistory: (ids: string[], deleteFiles: boolean) =>
+    invoke<DeleteHistoryResult>("build_delete_history", {
+      ids,
+      deleteFiles,
     }),
   revealInExplorer: (path: string) =>
     invoke<void>("artifact_reveal_in_explorer", { path }),
@@ -145,6 +156,7 @@ export const api = {
 
   // 应用元信息与版本更新（唯一源：GitHub latest.json）
   getAppMeta: () => invoke<AppMetaInfo>("app_get_meta"),
+  windowReady: () => invoke<void>("app_window_ready"),
   checkAppUpdate: () => invoke<UpdateCheckResult>("updater_check"),
   installAppUpdate: () => invoke<boolean>("updater_install"),
 };

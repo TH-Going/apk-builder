@@ -349,7 +349,8 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
         }
         "build_start" => {
             let pid = get_str("projectId")?;
-            let snap = build_orchestrator::start_build(state, &pid).map_err(|e| e.to_string())?;
+            let snap = build_orchestrator::start_build_with_source(state, &pid, "mcp")
+                .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
         "build_get_status" => {

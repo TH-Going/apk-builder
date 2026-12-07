@@ -23,6 +23,7 @@ import {
   ReloadOutlined,
   SettingOutlined,
   SyncOutlined,
+  ThunderboltOutlined,
   ToolOutlined,
 } from "@ant-design/icons";
 import { listen } from "@tauri-apps/api/event";
@@ -114,6 +115,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [updateProgress, setUpdateProgress] =
     useState<UpdateProgressPayload | null>(null);
   const [updateInstalled, setUpdateInstalled] = useState(false);
+  const [addingDefenderExcl, setAddingDefenderExcl] = useState(false);
 
   const prevOpenRef = useRef(false);
 
@@ -313,6 +315,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDraft((prev) => ({ ...prev, dataRoot: dir }));
     }
   };
+
+  const handleAddDefenderExclusion = async () => {
+    setAddingDefenderExcl(true);
+    try {
+      const res = await api.addDefenderExclusion();
+      await onRefreshEnv();
+      if (res.excluded) {
+        message.success("已成功将该目录加入 Windows Defender 排除列表");
+      }
+    } catch (err) {
+      message.error(formatError(err));
+    } finally {
+      setAddingDefenderExcl(false);
+    }
+  };
+
+  const defenderStatus = envStatus?.defenderStatus ?? null;
 
   const navItems: Array<{
     key: SettingsSectionKey;
@@ -553,6 +572,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                         <Button onClick={handlePickDataRoot}>选择</Button>
                       </Space.Compact>
+                    </div>
+                    <div
+                      className="setting-row"
+                      style={{
+                        borderTop: "1px solid #f1f5f9",
+                      }}
+                    >
+                      <div style={{ paddingRight: 12 }}>
+                        <div className="setting-row-title">
+                          <Space size={8} wrap>
+                            <span>Windows Defender 编译加速</span>
+                            {defenderStatus?.supported ? (
+                              defenderStatus.excluded ? (
+                                <Tag color="success" style={{ margin: 0 }}>
+                                  已排除
+                                </Tag>
+                              ) : !defenderStatus.realtimeEnabled ? (
+                                <Tag style={{ margin: 0 }}>实时防护未开启</Tag>
+                              ) : (
+                                <Tag color="warning" style={{ margin: 0 }}>
+                                  未排除（首编可能慢 1~2 倍）
+                                </Tag>
+                              )
+                            ) : (
+                              <Tag style={{ margin: 0 }}>未检测到或非标准服务</Tag>
+                            )}
+                          </Space>
+                        </div>
+                        <div className="setting-row-desc">
+                          {defenderStatus?.detail ||
+                            "将缓存与数据目录加入系统排除项，可大幅减少 Kotlin/D8 阶段磁盘实时扫描阻塞"}
+                        </div>
+                      </div>
+                      {defenderStatus?.supported &&
+                        defenderStatus.realtimeEnabled &&
+                        !defenderStatus.excluded && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            icon={<ThunderboltOutlined />}
+                            loading={addingDefenderExcl}
+                            onClick={handleAddDefenderExclusion}
+                          >
+                            一键加入排除
+                          </Button>
+                        )}
                     </div>
                   </div>
                 </Space>

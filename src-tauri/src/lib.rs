@@ -34,6 +34,8 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_show" => show_main_window(app),
             "tray_quit" => {
                 if let Some(st) = app.try_state::<AppState>() {
+                    // 退出前清理全部运行中的构建子进程树（Gradle/Java/Node），防止孤儿进程锁住目录
+                    st.cancel_all_active_builds_sync();
                     mcp::server::stop_mcp_server(&st);
                 }
                 app.exit(0);
@@ -111,9 +113,35 @@ pub fn run() {
                 });
             }
 
+            // 若当前以管理员权限运行，后台静默将数据目录加入 Windows Defender 排除列表
+            let st_def = app_state.clone();
+            let data_root_def = settings.data_root_path();
+            tauri::async_runtime::spawn(async move {
+                let excluded = tokio::task::spawn_blocking(move || {
+                    core::defender::try_auto_exclude_if_elevated(&data_root_def)
+                        .is_some_and(|s| s.excluded)
+                })
+                .await
+                .unwrap_or(false);
+                if excluded {
+                    st_def.emit_state_synced("env", None);
+                }
+            });
+
             app.manage(app_state);
             setup_system_tray(app)?;
-            show_main_window(app.handle());
+
+            // 默认由前端首帧调用 app_window_ready 展示主窗口以消除冷启动白屏；
+            // 同时安排 1200ms 兜底显示，防止异常情况下窗口一直不可见。
+            let app_fallback = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                if let Some(win) = app_fallback.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(true) {
+                        let _ = win.show();
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -128,6 +156,7 @@ pub fn run() {
             commands::env::env_inspect_dcloud_sdk,
             commands::env::env_register_dcloud_sdk,
             commands::env::env_remove_dcloud_sdk,
+            commands::env::env_add_defender_exclusion,
             // projects
             commands::project::project_list,
             commands::project::project_get,
@@ -156,8 +185,10 @@ pub fn run() {
             commands::build::build_start,
             commands::build::build_cancel,
             commands::build::build_get_status,
+            commands::build::build_list_snapshots,
             commands::build::build_read_logs,
             commands::build::build_get_history,
+            commands::build::build_delete_history,
             commands::build::artifact_reveal_in_explorer,
             // mcp
             commands::mcp::mcp_get_status,
@@ -166,6 +197,7 @@ pub fn run() {
             commands::mcp::mcp_list_catalog,
             // app & updater
             commands::updater::app_get_meta,
+            commands::updater::app_window_ready,
             commands::updater::updater_check,
             commands::updater::updater_install,
         ])
@@ -220,6 +252,55 @@ mod tests {
     fn embedded_skill_is_single_apk_builder() {
         let skill = include_str!("../resources/skill/SKILL.md");
         assert!(skill.contains("name: apk-builder"));
+    }
+
+    #[test]
+    fn incremental_sync_and_write_if_changed_work() {
+        use crate::utils::paths::{
+            recommended_gradle_xmx_mb, sync_dir_incremental, sync_files_map_incremental,
+            write_if_changed,
+        };
+        use std::collections::BTreeMap;
+
+        let base = std::env::temp_dir().join(format!("apk-builder-test-{}", uuid::Uuid::new_v4().simple()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let cfg = base.join("gradle.properties");
+        assert!(write_if_changed(&cfg, "k=v\n").unwrap());
+        assert!(!write_if_changed(&cfg, "k=v\n").unwrap());
+        assert!(write_if_changed(&cfg, "k=v2\n").unwrap());
+
+        std::fs::write(src.join("a.txt"), "hello").unwrap();
+        std::fs::write(src.join("b.txt"), "world").unwrap();
+        let st1 = sync_dir_incremental(&src, &dst, &[], false).unwrap();
+        assert_eq!(st1.updated, 2);
+        assert_eq!(st1.skipped, 0);
+
+        let st2 = sync_dir_incremental(&src, &dst, &[], false).unwrap();
+        assert_eq!(st2.updated, 0);
+        assert_eq!(st2.skipped, 2);
+
+        std::fs::remove_file(src.join("b.txt")).unwrap();
+        let st3 = sync_dir_incremental(&src, &dst, &[], false).unwrap();
+        assert_eq!(st3.skipped, 1);
+        assert_eq!(st3.removed, 1);
+        assert!(!dst.join("b.txt").exists());
+
+        let libs_dst = base.join("libs");
+        let mut desired = BTreeMap::new();
+        desired.insert("a.aar".to_string(), src.join("a.txt"));
+        let l1 = sync_files_map_incremental(&desired, &libs_dst, true).unwrap();
+        assert_eq!(l1.updated, 1);
+        let l2 = sync_files_map_incremental(&desired, &libs_dst, true).unwrap();
+        assert_eq!(l2.updated, 0);
+        assert_eq!(l2.skipped, 1);
+
+        let xmx = recommended_gradle_xmx_mb();
+        assert!((1536..=4096).contains(&xmx));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

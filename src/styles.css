@@ -307,6 +307,13 @@ body,
   white-space: pre-wrap;
   word-break: break-all;
 }
+.terminal-line-virtual {
+  height: 20px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .terminal-ts {
   color: #64748b;
   margin-right: 8px;

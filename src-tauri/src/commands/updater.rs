@@ -1,9 +1,10 @@
 use crate::error::AppError;
 use crate::state::AppState;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 /// 唯一固定的更新源：GitHub Releases latest.json
@@ -97,6 +98,16 @@ pub fn app_get_meta() -> AppMetaInfo {
     }
 }
 
+/// 前端首帧就绪后展示主窗口，彻底消除 WebView2 冷启动白屏闪烁
+#[tauri::command]
+pub fn app_window_ready(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 #[tauri::command]
 pub async fn updater_check(
     app: AppHandle,
@@ -134,6 +145,15 @@ pub async fn updater_install(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
+    if state.has_running_build() {
+        return Err(AppError::coded(
+            "UPDATER_BUILD_IN_PROGRESS",
+            "当前有正在进行的打包任务，暂不允许安装更新并重启",
+            Some("请等待打包完成或先点击「停止构建」后再升级。".to_string()),
+            None,
+        ));
+    }
+
     let updater = build_updater(&app, &state)?;
     let maybe_update = updater
         .check()
@@ -145,8 +165,12 @@ pub async fn updater_install(
     };
 
     let downloaded_acc = Arc::new(AtomicU64::new(0));
+    let last_emitted_pct = Arc::new(AtomicU8::new(255));
+    let last_emitted_at = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
     let app_for_chunk = app.clone();
     let acc_for_chunk = downloaded_acc.clone();
+    let pct_for_chunk = last_emitted_pct.clone();
+    let time_for_chunk = last_emitted_at.clone();
     let app_for_finish = app.clone();
 
     update
@@ -161,6 +185,27 @@ pub async fn updater_install(
                         None
                     }
                 });
+
+                // 节流：每变化 >= 1% 或距上次发射 >= 100ms 才推送前端，避免每个 HTTP chunk 轰炸 IPC
+                let pct_changed = percent
+                    .map(|p| p != pct_for_chunk.load(Ordering::Relaxed))
+                    .unwrap_or(false);
+                let mut should_emit = percent == Some(100);
+                if !should_emit {
+                    if let Ok(mut last) = time_for_chunk.try_lock() {
+                        if last.elapsed() >= Duration::from_millis(100) || pct_changed {
+                            *last = Instant::now();
+                            should_emit = true;
+                        }
+                    }
+                }
+                if !should_emit {
+                    return;
+                }
+                if let Some(p) = percent {
+                    pct_for_chunk.store(p, Ordering::Relaxed);
+                }
+
                 let _ = app_for_chunk.emit(
                     "updater:progress",
                     UpdateProgressPayload {

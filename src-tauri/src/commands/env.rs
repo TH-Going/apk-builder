@@ -1,5 +1,5 @@
-use crate::error::AppResult;
-use crate::models::env::{DcloudSdkInspection, EnvStatusReport};
+use crate::error::{AppError, AppResult};
+use crate::models::env::{DefenderExclusionStatus, DcloudSdkInspection, EnvStatusReport};
 use crate::models::settings::{DcloudSdkProfile, GlobalSettings};
 use crate::services::env_service;
 use crate::state::AppState;
@@ -16,7 +16,10 @@ pub async fn env_save_settings(
     settings: GlobalSettings,
 ) -> AppResult<GlobalSettings> {
     let old = state.get_settings();
-    let saved = state.save_settings(settings)?;
+    let st = state.inner().clone();
+    let saved = tokio::task::spawn_blocking(move || st.save_settings(settings))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))??;
 
     // 若 MCP 端口或开关变更，平滑同步本地 MCP Server 状态
     if old.mcp.enabled != saved.mcp.enabled || old.mcp.port != saved.mcp.port {
@@ -25,6 +28,19 @@ pub async fn env_save_settings(
         } else {
             crate::mcp::server::stop_mcp_server(&state);
         }
+    }
+
+    // 若数据根目录变更，管理员模式下自动静默排除并通知前端重检 Defender 状态
+    if old.data_root != saved.data_root {
+        let st_def = state.inner().clone();
+        let data_root_def = saved.data_root_path();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::core::defender::try_auto_exclude_if_elevated(&data_root_def)
+            })
+            .await;
+            st_def.emit_state_synced("env", None);
+        });
     }
     Ok(saved)
 }
@@ -64,19 +80,34 @@ pub async fn env_install_android_components(
 }
 
 #[tauri::command]
-pub fn env_inspect_dcloud_sdk(sdk_root: String) -> AppResult<DcloudSdkInspection> {
-    env_service::inspect_dcloud_sdk(&sdk_root)
+pub async fn env_inspect_dcloud_sdk(sdk_root: String) -> AppResult<DcloudSdkInspection> {
+    tokio::task::spawn_blocking(move || env_service::inspect_dcloud_sdk(&sdk_root))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
-pub fn env_register_dcloud_sdk(
+pub async fn env_register_dcloud_sdk(
     state: State<'_, AppState>,
     sdk_root: String,
 ) -> AppResult<DcloudSdkProfile> {
-    env_service::register_dcloud_sdk(&state, &sdk_root)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || env_service::register_dcloud_sdk(&st, &sdk_root))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
-pub fn env_remove_dcloud_sdk(state: State<'_, AppState>, sdk_id: String) -> AppResult<()> {
-    env_service::remove_dcloud_sdk(&state, &sdk_id)
+pub async fn env_remove_dcloud_sdk(state: State<'_, AppState>, sdk_id: String) -> AppResult<()> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || env_service::remove_dcloud_sdk(&st, &sdk_id))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
+}
+
+#[tauri::command]
+pub async fn env_add_defender_exclusion(
+    state: State<'_, AppState>,
+) -> AppResult<DefenderExclusionStatus> {
+    env_service::add_defender_exclusion(&state).await
 }

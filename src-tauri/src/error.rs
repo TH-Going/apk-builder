@@ -25,12 +25,6 @@ pub enum AppError {
 
     #[error("JSON 序列化错误: {0}")]
     Json(#[from] serde_json::Error),
-
-    #[error("模板渲染错误: {0}")]
-    Template(#[from] minijinja::Error),
-
-    #[error("内部错误: {0}")]
-    Anyhow(#[from] anyhow::Error),
 }
 
 impl AppError {
@@ -80,18 +74,6 @@ impl AppError {
                 message: format!("JSON 解析失败: {e}"),
                 hint: None,
                 details: Some(e.to_string()),
-            },
-            AppError::Template(e) => ErrorPayload {
-                code: "TEMPLATE_ERROR".to_string(),
-                message: format!("工程模板渲染失败: {e}"),
-                hint: None,
-                details: Some(e.to_string()),
-            },
-            AppError::Anyhow(e) => ErrorPayload {
-                code: "INTERNAL_ERROR".to_string(),
-                message: e.to_string(),
-                hint: None,
-                details: Some(format!("{e:?}")),
             },
         }
     }

@@ -1,29 +1,33 @@
 use crate::core::{
-    archiver, dcloud_sdk, gradle_runner, icon_processor, keytool, mise, resource_loader,
+    archiver, dcloud_sdk, defender, gradle_runner, icon_processor, keytool, mise, resource_loader,
     uniappx_builder, workspace,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::build::{
     BuildDiagnosis, BuildHistoryItem, BuildLogEntry, BuildLogsPage, BuildStatusSnapshot,
-    PreflightCheckItem, PreflightReport,
+    DeleteHistoryResult, PreflightCheckItem, PreflightReport,
 };
 use crate::models::project::ResourceSource;
 use crate::services::{project_service, recipe_service};
-use crate::state::{ActiveBuildTask, AppState};
+use crate::state::{now_epoch_ms, ActiveBuildTask, AppState, MAX_IN_MEMORY_LOG_LINES};
 use crate::utils::paths::{ensure_dir, read_json_file, write_json_file};
 use crate::utils::process::{kill_process_tree, reveal_in_explorer};
 use chrono::Local;
 use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::collections::{HashSet, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::Emitter;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BuildStageEvent {
     build_id: String,
+    project_id: String,
     stage_index: i32,
     stage_name: String,
     progress: u8,
@@ -31,9 +35,17 @@ struct BuildStageEvent {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BuildLogEvent {
+struct BuildLogsBatchEvent {
     build_id: String,
-    entry: BuildLogEntry,
+    project_id: String,
+    entries: Vec<BuildLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildStartedEvent {
+    snapshot: BuildStatusSnapshot,
+    source: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -434,8 +446,17 @@ pub fn preflight_check(state: &AppState, project_id: &str) -> AppResult<Prefligh
     })
 }
 
-/// 启动异步 5 阶段离线打包流水线
+/// 启动异步 5 阶段离线打包流水线（默认来源标记为 UI）
 pub fn start_build(state: &AppState, project_id: &str) -> AppResult<BuildStatusSnapshot> {
+    start_build_with_source(state, project_id, "ui")
+}
+
+/// 启动异步 5 阶段离线打包流水线并指明触发来源（"ui" | "mcp"）
+pub fn start_build_with_source(
+    state: &AppState,
+    project_id: &str,
+    source: &str,
+) -> AppResult<BuildStatusSnapshot> {
     let settings = state.get_settings();
     let proj = project_service::get_project(state, project_id)?;
 
@@ -468,6 +489,7 @@ pub fn start_build(state: &AppState, project_id: &str) -> AppResult<BuildStatusS
     }
 
     let build_id = format!("b-{}", uuid::Uuid::new_v4().simple());
+    let trigger_source = source.to_string();
     let initial_snapshot = BuildStatusSnapshot {
         build_id: build_id.clone(),
         project_id: proj.id.clone(),
@@ -479,6 +501,7 @@ pub fn start_build(state: &AppState, project_id: &str) -> AppResult<BuildStatusS
         result_apk: None,
         diagnosis: None,
         total_log_lines: 0,
+        trigger_source: Some(trigger_source.clone()),
     };
 
     let cancel_token = CancellationToken::new();
@@ -490,18 +513,37 @@ pub fn start_build(state: &AppState, project_id: &str) -> AppResult<BuildStatusS
             build_id.clone(),
             ActiveBuildTask {
                 snapshot: initial_snapshot.clone(),
-                logs: Vec::new(),
+                logs: VecDeque::with_capacity(512),
                 cancel_token: cancel_token.clone(),
                 child_pid: child_pid.clone(),
+                created_at_ms: now_epoch_ms(),
             },
         );
         *state.latest_build_id.lock().unwrap() = Some(build_id.clone());
     }
+    state.prune_finished_builds();
+
+    // 在异步流水线启动前先广播 build:started，确保严格早于 stage-changed / logs-batch 到达前端
+    let _ = state.app_handle.emit(
+        "build:started",
+        BuildStartedEvent {
+            snapshot: initial_snapshot.clone(),
+            source: trigger_source.clone(),
+        },
+    );
 
     let state_bg = state.clone();
     let build_id_bg = build_id.clone();
     tauri::async_runtime::spawn(async move {
-        execute_pipeline(state_bg, build_id_bg, proj, cancel_token, child_pid).await;
+        execute_pipeline(
+            state_bg,
+            build_id_bg,
+            proj,
+            trigger_source,
+            cancel_token,
+            child_pid,
+        )
+        .await;
     });
 
     Ok(initial_snapshot)
@@ -510,30 +552,101 @@ pub fn start_build(state: &AppState, project_id: &str) -> AppResult<BuildStatusS
 async fn execute_pipeline(
     state: AppState,
     build_id: String,
-    mut proj: crate::models::project::ProjectConfig,
+    proj: crate::models::project::ProjectConfig,
+    trigger_source: String,
     cancel_token: CancellationToken,
     child_pid: Arc<Mutex<Option<u32>>>,
 ) {
     let started = Instant::now();
     let settings = state.get_settings();
+    let project_id = proj.id.clone();
 
-    let push_log = |level: &str, text: String| {
-        let entry = BuildLogEntry {
-            ts: Local::now().format("%H:%M:%S%.3f").to_string(),
-            level: level.to_string(),
-            text,
+    // 批量日志聚合器：每 50ms 或满 32 行合并推一次 IPC 事件，并同步缓冲落盘到 <workspace>/last-build.log
+    let log_file_path = settings.workspaces_dir().join(&proj.id).join("last-build.log");
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<BuildLogEntry>();
+    let flush_state = state.clone();
+    let flush_build_id = build_id.clone();
+    let flush_project_id = project_id.clone();
+    let flush_log_path = log_file_path.clone();
+
+    let flush_handle = tauri::async_runtime::spawn(async move {
+        let mut log_file = flush_log_path
+            .parent()
+            .and_then(|p| std::fs::create_dir_all(p).ok())
+            .and_then(|_| std::fs::File::create(&flush_log_path).ok())
+            .map(std::io::BufWriter::new);
+
+        let mut batch: Vec<BuildLogEntry> = Vec::with_capacity(32);
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let emit_batch = |batch: &mut Vec<BuildLogEntry>,
+                          log_file: &mut Option<std::io::BufWriter<std::fs::File>>| {
+            if batch.is_empty() {
+                return;
+            }
+            if let Some(ref mut writer) = log_file {
+                for e in batch.iter() {
+                    let _ = writeln!(writer, "[{}] [{}] {}", e.ts, e.level, e.text);
+                }
+                let _ = writer.flush();
+            }
+            {
+                let mut guard = flush_state.builds.lock().unwrap();
+                if let Some(task) = guard.get_mut(&flush_build_id) {
+                    for e in batch.iter() {
+                        if task.logs.len() >= MAX_IN_MEMORY_LOG_LINES {
+                            task.logs.pop_front();
+                        }
+                        task.logs.push_back(e.clone());
+                    }
+                    task.snapshot.total_log_lines += batch.len();
+                }
+            }
+            let payload_entries = std::mem::take(batch);
+            let _ = flush_state.app_handle.emit(
+                "build:logs-batch",
+                BuildLogsBatchEvent {
+                    build_id: flush_build_id.clone(),
+                    project_id: flush_project_id.clone(),
+                    entries: payload_entries,
+                },
+            );
         };
-        if let Some(task) = state.builds.lock().unwrap().get_mut(&build_id) {
-            task.logs.push(entry.clone());
-            task.snapshot.total_log_lines = task.logs.len();
+
+        loop {
+            tokio::select! {
+                maybe_entry = log_rx.recv() => {
+                    match maybe_entry {
+                        Some(entry) => {
+                            batch.push(entry);
+                            if batch.len() >= 32 {
+                                emit_batch(&mut batch, &mut log_file);
+                            }
+                        }
+                        None => {
+                            emit_batch(&mut batch, &mut log_file);
+                            break;
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    emit_batch(&mut batch, &mut log_file);
+                }
+            }
         }
-        let _ = state.app_handle.emit(
-            "build:log",
-            BuildLogEvent {
-                build_id: build_id.clone(),
-                entry,
-            },
-        );
+    });
+
+    let push_log = {
+        let tx = log_tx.clone();
+        move |level: &str, text: String| {
+            let entry = BuildLogEntry {
+                ts: Local::now().format("%H:%M:%S%.3f").to_string(),
+                level: level.to_string(),
+                text,
+            };
+            let _ = tx.send(entry);
+        }
     };
 
     let set_stage = |idx: i32, name: &str, progress: u8| {
@@ -546,6 +659,7 @@ async fn execute_pipeline(
             "build:stage-changed",
             BuildStageEvent {
                 build_id: build_id.clone(),
+                project_id: project_id.clone(),
                 stage_index: idx,
                 stage_name: name.to_string(),
                 progress,
@@ -594,8 +708,19 @@ async fn execute_pipeline(
             _ => (None, None),
         };
 
-        // 蒸汽模式（AGP 9 / Gradle 9）强制使用 JDK 21，避免旧配置残留 temurin-17 导致 class file 65.0 报错
-        let effective_java = if sdk.sdk_kind == "uniappx_vapor" {
+        // 蒸汽模式（AGP 9 / Gradle 9）强制使用 JDK 21；
+        // Gradle 8.x 项目若本机已安装 temurin-21 且非手动路径模式，自动优先使用 JDK 21 跑 Gradle/Kotlin 编译器
+        let gradle_major = sdk
+            .gradle_version
+            .split('.')
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let auto_upgraded_jdk21 = sdk.sdk_kind != "uniappx_vapor"
+            && gradle_major >= 8
+            && settings.mise.mode != crate::models::settings::RuntimeMode::ManualPaths
+            && mise::is_tool_installed(&settings, "java", "temurin-21");
+        let effective_java = if sdk.sdk_kind == "uniappx_vapor" || auto_upgraded_jdk21 {
             "temurin-21"
         } else {
             sdk.required_java.as_str()
@@ -628,6 +753,13 @@ async fn execute_pipeline(
                     .unwrap_or("(系统默认)")
             ),
         );
+        if auto_upgraded_jdk21 {
+            push_log(
+                "info",
+                "  已自动选用本机 JDK 21 运行 Gradle/Kotlin 编译器（目标字节码仍保持 Java 1.8 兼容）"
+                    .to_string(),
+            );
+        }
 
         if cancel_token.is_cancelled() {
             return Err(AppError::coded("BUILD_CANCELLED", "构建已中止", None, None));
@@ -661,32 +793,167 @@ async fn execute_pipeline(
         };
         let use_custom_signing = keystore_ready && signing_secret.is_some();
 
-        if is_uniappx_pipeline {
-            let prepared_ux = uniappx_builder::prepare_uniappx_resources(
+        // 与 Stage 1 并发启动：Stage 3 图标/启动图切图（日志先暂存，Stage 3 节点统一按序输出）
+        let res_dir = workspace_dir.join("app").join("src").join("main").join("res");
+        ensure_dir(&res_dir)?;
+        let icons_for_bg = proj.icons.clone();
+        let res_dir_for_bg = res_dir.clone();
+        let icon_handle = tokio::task::spawn_blocking(move || -> AppResult<Vec<(String, String)>> {
+            let mut logs = Vec::new();
+            icon_processor::process_icons(&icons_for_bg, &res_dir_for_bg, |lvl, msg| {
+                logs.push((lvl.to_string(), msg));
+            })?;
+            Ok(logs)
+        });
+
+        // 当本次将跑耗时数秒的前端无头编译时，同时在后台并发预热 Gradle Daemon 与检测 Defender 排除状态
+        let need_headless_build = if is_uniappx_pipeline {
+            uniappx_builder::will_run_headless_frontend_build(
                 &proj,
                 &settings,
                 &sdk,
                 &workspace_dir,
                 &runtime_envs,
+            )
+        } else {
+            resource_loader::will_run_headless_frontend_build(
+                &proj,
+                &settings,
+                &workspace_dir,
+                &runtime_envs,
+            )
+        };
+
+        let warmup_cancel = cancel_token.child_token();
+        let mut warmup_handle: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut defender_handle: Option<
+            tokio::task::JoinHandle<crate::models::env::DefenderExclusionStatus>,
+        > = None;
+
+        if need_headless_build {
+            push_log(
+                "info",
+                "  正在后台并发预热 Gradle Daemon 与图标资源...".to_string(),
+            );
+            let data_root_for_def = settings.data_root_path();
+            defender_handle = Some(tokio::task::spawn_blocking(move || {
+                defender::check_data_root_exclusion(&data_root_for_def)
+            }));
+
+            let ws_for_warmup = workspace_dir.clone();
+            let settings_for_warmup = settings.clone();
+            let sdk_for_warmup = sdk.clone();
+            let envs_for_warmup = runtime_envs.clone();
+            let cancel_for_warmup = warmup_cancel.clone();
+            let is_ux_for_warmup = is_uniappx_pipeline;
+            warmup_handle = Some(tokio::spawn(async move {
+                let ws_init = ws_for_warmup.clone();
+                let preinit_ok = tokio::task::spawn_blocking(move || {
+                    if is_ux_for_warmup {
+                        uniappx_builder::preinit_gradle_wrapper_and_props(
+                            &ws_init,
+                            &settings_for_warmup,
+                            &sdk_for_warmup,
+                        )
+                    } else {
+                        workspace::preinit_gradle_wrapper_and_props(
+                            &ws_init,
+                            &settings_for_warmup,
+                            &sdk_for_warmup,
+                        )
+                    }
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(false);
+
+                if !preinit_ok || cancel_for_warmup.is_cancelled() {
+                    return false;
+                }
+                gradle_runner::warmup_gradle_daemon(
+                    &ws_for_warmup,
+                    &envs_for_warmup,
+                    cancel_for_warmup,
+                )
+                .await
+            }));
+        }
+
+        let finish_concurrent_stage1 = |defender_h: Option<
+            tokio::task::JoinHandle<crate::models::env::DefenderExclusionStatus>,
+        >| async move {
+            if let Some(dh) = defender_h {
+                if let Ok(def) = dh.await {
+                    if def.supported && def.realtime_enabled && !def.excluded {
+                        return Some(format!(
+                            "  提示: Windows Defender 实时防护正在扫描 {}，可在「系统设置 -> 常规与构建 -> 存储与缓存」一键加入排除列表以显著提速首编",
+                            def.target_dir
+                        ));
+                    }
+                }
+            }
+            None
+        };
+
+        if is_uniappx_pipeline {
+            let prep_res = uniappx_builder::prepare_uniappx_resources(
+                &proj,
+                &settings,
+                &sdk,
+                &workspace_dir,
+                &runtime_envs,
+                Some(&cancel_token),
+                Some(&child_pid),
                 |lvl, msg| push_log(lvl, msg),
             )
-            .await?;
+            .await;
 
-            // ========== Stage 2: uni-app x 工作区同步与模板重渲染 ==========
+            if prep_res.is_err() {
+                warmup_cancel.cancel();
+            }
+            if let Some(wh) = warmup_handle {
+                let _ = wh.await;
+            }
+            if let Some(warn_msg) = finish_concurrent_stage1(defender_handle).await {
+                push_log("warn", warn_msg);
+            }
+            let prepared_ux = prep_res?;
+
+            if cancel_token.is_cancelled() {
+                return Err(AppError::coded("BUILD_CANCELLED", "构建已中止", None, None));
+            }
+
+            // ========== Stage 2: uni-app x 工作区差量同步与模板重渲染 ==========
             set_stage(1, "模板重渲染", 35);
             push_log(
                 "stage",
                 "=== [Stage 2/5] uni-app x 工作区差量同步与 Gradle/Manifest 重渲染 ===".to_string(),
             );
-            uniappx_builder::sync_and_render_uniappx_workspace(
-                &workspace_dir,
-                &proj,
-                &settings,
-                &sdk,
-                &prepared_ux,
-                use_custom_signing,
-                |lvl, msg| push_log(lvl, msg),
-            )?;
+            let ws_clone = workspace_dir.clone();
+            let proj_clone = proj.clone();
+            let settings_clone = settings.clone();
+            let sdk_clone = sdk.clone();
+            let log_tx_stage2 = log_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                uniappx_builder::sync_and_render_uniappx_workspace(
+                    &ws_clone,
+                    &proj_clone,
+                    &settings_clone,
+                    &sdk_clone,
+                    &prepared_ux,
+                    use_custom_signing,
+                    |lvl, msg| {
+                        let _ = log_tx_stage2.send(BuildLogEntry {
+                            ts: Local::now().format("%H:%M:%S%.3f").to_string(),
+                            level: lvl.to_string(),
+                            text: msg,
+                        });
+                    },
+                )
+            })
+            .await
+            .map_err(|e| AppError::coded("PIPELINE_JOIN_ERR", e.to_string(), None, None))??;
         } else {
             let target_apps_dir = workspace_dir
                 .join("app")
@@ -695,17 +962,34 @@ async fn execute_pipeline(
                 .join("assets")
                 .join("apps");
             let sdk_version = dcloud_sdk::extract_sdk_version(&sdk);
-            let uts_detected = resource_loader::prepare_app_resources(
+            let prep_res = resource_loader::prepare_app_resources(
                 &proj,
                 &settings,
                 &runtime_envs,
                 &target_apps_dir,
                 sdk_version.as_deref(),
+                Some(&cancel_token),
+                Some(&child_pid),
                 |lvl, msg| push_log(lvl, msg),
             )
-            .await?;
+            .await;
 
-            // ========== Stage 2: 工作区同步与纯净模板重渲染 ==========
+            if prep_res.is_err() {
+                warmup_cancel.cancel();
+            }
+            if let Some(wh) = warmup_handle {
+                let _ = wh.await;
+            }
+            if let Some(warn_msg) = finish_concurrent_stage1(defender_handle).await {
+                push_log("warn", warn_msg);
+            }
+            let uts_detected = prep_res?;
+
+            if cancel_token.is_cancelled() {
+                return Err(AppError::coded("BUILD_CANCELLED", "构建已中止", None, None));
+            }
+
+            // ========== Stage 2: 工作区差量同步与纯净模板重渲染 ==========
             set_stage(1, "模板重渲染", 35);
             push_log(
                 "stage",
@@ -723,29 +1007,52 @@ async fn execute_pipeline(
             }
 
             let all_recipes = recipe_service::list_recipes(&state)?;
-            workspace::sync_and_render_workspace(
-                &workspace_dir,
-                &proj,
-                &settings,
-                &sdk,
-                &all_recipes,
-                &uts_detected,
-                use_custom_signing,
-                |lvl, msg| push_log(lvl, msg),
-            )?;
+            let ws_clone = workspace_dir.clone();
+            let proj_clone = proj.clone();
+            let settings_clone = settings.clone();
+            let sdk_clone = sdk.clone();
+            let log_tx_stage2 = log_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                workspace::sync_and_render_workspace(
+                    &ws_clone,
+                    &proj_clone,
+                    &settings_clone,
+                    &sdk_clone,
+                    &all_recipes,
+                    &uts_detected,
+                    use_custom_signing,
+                    |lvl, msg| {
+                        let _ = log_tx_stage2.send(BuildLogEntry {
+                            ts: Local::now().format("%H:%M:%S%.3f").to_string(),
+                            level: lvl.to_string(),
+                            text: msg,
+                        });
+                    },
+                )
+            })
+            .await
+            .map_err(|e| AppError::coded("PIPELINE_JOIN_ERR", e.to_string(), None, None))??;
         }
 
         if cancel_token.is_cancelled() {
             return Err(AppError::coded("BUILD_CANCELLED", "构建已中止", None, None));
         }
 
-        // ========== Stage 3: 图标与启动图处理 ==========
+        // ========== Stage 3: 图标与启动图处理（已在 Stage 1 期间并行完成，此处汇合结果并输出日志） ==========
         set_stage(2, "图标与资源处理", 55);
         push_log("stage", "=== [Stage 3/5] 图标与启动图多密度切图 ===".to_string());
-        let res_dir = workspace_dir.join("app").join("src").join("main").join("res");
-        icon_processor::process_icons(&proj.icons, &res_dir, |lvl, msg| push_log(lvl, msg))?;
+        let icon_logs = icon_handle
+            .await
+            .map_err(|e| AppError::coded("PIPELINE_JOIN_ERR", e.to_string(), None, None))??;
+        for (lvl, msg) in icon_logs {
+            push_log(&lvl, msg);
+        }
 
-        // ========== Stage 4: Gradle 编译与签名 ==========
+        if cancel_token.is_cancelled() {
+            return Err(AppError::coded("BUILD_CANCELLED", "构建已中止", None, None));
+        }
+
+        // ========== Stage 4: Gradle 编译与签名（实时解析 Task 里程碑推进进度） ==========
         set_stage(3, "Gradle 编译签名", 70);
         push_log("stage", "=== [Stage 4/5] Gradle 编译与签名 ===".to_string());
 
@@ -764,6 +1071,7 @@ async fn execute_pipeline(
             cancel_token.clone(),
             child_pid.clone(),
             |lvl, msg| push_log(lvl, msg),
+            |pct, sub_stage| set_stage(3, sub_stage, pct),
         )
         .await?;
 
@@ -771,7 +1079,14 @@ async fn execute_pipeline(
         set_stage(4, "产物归档交付", 95);
         push_log("stage", "=== [Stage 5/5] 产物规范命名与归档 ===".to_string());
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let artifact = archiver::archive_apk(&workspace_dir, &proj, &settings, elapsed_ms)?;
+        let ws_clone = workspace_dir.clone();
+        let proj_clone = proj.clone();
+        let settings_clone = settings.clone();
+        let artifact = tokio::task::spawn_blocking(move || {
+            archiver::archive_apk(&ws_clone, &proj_clone, &settings_clone, elapsed_ms)
+        })
+        .await
+        .map_err(|e| AppError::coded("PIPELINE_JOIN_ERR", e.to_string(), None, None))??;
         push_log(
             "success",
             format!("  打包成功！产物已归档至: {}", artifact.full_path),
@@ -783,7 +1098,6 @@ async fn execute_pipeline(
 
     let final_snapshot = match res {
         Ok(artifact) => {
-            // 更新项目历史与自动递增 versionCode
             let duration_str = format!("{:.1}s", artifact.duration_ms as f64 / 1000.0);
             let hist_item = BuildHistoryItem {
                 id: build_id.clone(),
@@ -799,17 +1113,25 @@ async fn execute_pipeline(
             };
             let _ = append_history(&state, hist_item);
 
-            proj.last_build_at = Some(artifact.finished_at.clone());
-            proj.last_build_status = Some("success".to_string());
-            proj.last_apk_path = Some(artifact.full_path.clone());
-            let _ = project_service::save_project(&state, proj);
+            // 从磁盘重新读取最新项目配置再回写 last_build_*，避免覆盖用户在构建期间修改的配置
+            if let Ok(mut latest_proj) = project_service::get_project(&state, &proj.id) {
+                latest_proj.last_build_at = Some(artifact.finished_at.clone());
+                latest_proj.last_build_status = Some("success".to_string());
+                latest_proj.last_apk_path = Some(artifact.full_path.clone());
+                let _ = project_service::save_project(&state, latest_proj);
+            }
 
             if settings.auto_reveal_after_build {
                 let _ = reveal_in_explorer(std::path::Path::new(&artifact.full_path));
             }
 
+            // 先关闭日志发送通道并等待最后一批日志全部刷出
+            drop(push_log);
+            drop(log_tx);
+            let _ = flush_handle.await;
+
             let mut guard = state.builds.lock().unwrap();
-            let snap = if let Some(t) = guard.get_mut(&build_id) {
+            if let Some(t) = guard.get_mut(&build_id) {
                 t.snapshot.status = "success".to_string();
                 t.snapshot.progress = 100;
                 t.snapshot.result_apk = Some(artifact);
@@ -817,8 +1139,8 @@ async fn execute_pipeline(
             } else {
                 BuildStatusSnapshot {
                     build_id: build_id.clone(),
-                    project_id: String::new(),
-                    project_name: String::new(),
+                    project_id: proj.id.clone(),
+                    project_name: proj.display_name.clone(),
                     status: "success".to_string(),
                     stage_index: 4,
                     stage_name: "产物归档交付".to_string(),
@@ -826,9 +1148,9 @@ async fn execute_pipeline(
                     result_apk: Some(artifact),
                     diagnosis: None,
                     total_log_lines: 0,
+                    trigger_source: Some(trigger_source.clone()),
                 }
-            };
-            snap
+            }
         }
         Err(err) => {
             let payload = err.to_payload();
@@ -837,6 +1159,10 @@ async fn execute_pipeline(
                 if is_cancelled { "warn" } else { "error" },
                 format!("[{}] {}", payload.code, payload.message),
             );
+
+            drop(push_log);
+            drop(log_tx);
+            let _ = flush_handle.await;
 
             let diag = if is_cancelled {
                 None
@@ -853,7 +1179,7 @@ async fn execute_pipeline(
             };
 
             let mut guard = state.builds.lock().unwrap();
-            let snap = if let Some(t) = guard.get_mut(&build_id) {
+            if let Some(t) = guard.get_mut(&build_id) {
                 t.snapshot.status = if is_cancelled {
                     "cancelled".to_string()
                 } else {
@@ -877,11 +1203,13 @@ async fn execute_pipeline(
                     result_apk: None,
                     diagnosis: diag,
                     total_log_lines: 0,
+                    trigger_source: Some(trigger_source.clone()),
                 }
-            };
-            snap
+            }
         }
     };
+
+    state.prune_finished_builds();
 
     let _ = state.app_handle.emit(
         "build:finished",
@@ -933,6 +1261,17 @@ pub fn get_build_status(
     Ok(guard.get(&id).map(|t| t.snapshot.clone()))
 }
 
+/// 列出内存中所有活跃与最近的构建任务快照（按创建时间倒序，用于并行构建恢复）
+pub fn list_build_snapshots(state: &AppState) -> AppResult<Vec<BuildStatusSnapshot>> {
+    let guard = state.builds.lock().unwrap();
+    let mut list: Vec<(u64, BuildStatusSnapshot)> = guard
+        .values()
+        .map(|t| (t.created_at_ms, t.snapshot.clone()))
+        .collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(list.into_iter().map(|(_, s)| s).collect())
+}
+
 pub fn read_build_logs(
     state: &AppState,
     build_id: Option<&str>,
@@ -955,20 +1294,25 @@ pub fn read_build_logs(
         .get(&id)
         .ok_or_else(|| AppError::not_found(format!("未找到构建任务: {id}")))?;
 
-    let filtered: Vec<BuildLogEntry> = task
-        .logs
-        .iter()
-        .filter(|e| match level_filter {
+    let cap = limit.clamp(1, 500);
+    let mut total: usize = 0;
+    let mut entries = Vec::with_capacity(cap.min(task.logs.len()));
+
+    // 单次遍历计数 + 仅克隆当前页所需条目，彻底避免全量日志克隆
+    for e in task.logs.iter() {
+        let matched = match level_filter {
             Some("error") => e.level == "error" || e.level == "warn",
             Some("stage") => e.level == "stage" || e.level == "success",
             _ => true,
-        })
-        .cloned()
-        .collect();
-
-    let total = filtered.len();
-    let cap = limit.clamp(1, 500);
-    let entries = filtered.into_iter().skip(offset).take(cap).collect();
+        };
+        if !matched {
+            continue;
+        }
+        if total >= offset && entries.len() < cap {
+            entries.push(e.clone());
+        }
+        total += 1;
+    }
 
     Ok(BuildLogsPage {
         build_id: id,
@@ -978,11 +1322,17 @@ pub fn read_build_logs(
     })
 }
 
+fn history_file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn history_file_path(state: &AppState) -> PathBuf {
     state.get_settings().data_root_path().join("history.json")
 }
 
 fn append_history(state: &AppState, item: BuildHistoryItem) -> AppResult<()> {
+    let _lock = history_file_lock().lock().unwrap();
     let path = history_file_path(state);
     let mut items: Vec<BuildHistoryItem> = if path.exists() {
         read_json_file(&path).unwrap_or_default()
@@ -995,6 +1345,7 @@ fn append_history(state: &AppState, item: BuildHistoryItem) -> AppResult<()> {
 }
 
 pub fn get_history(state: &AppState, project_id: Option<&str>) -> AppResult<Vec<BuildHistoryItem>> {
+    let _lock = history_file_lock().lock().unwrap();
     let path = history_file_path(state);
     if !path.exists() {
         return Ok(Vec::new());
@@ -1004,5 +1355,228 @@ pub fn get_history(state: &AppState, project_id: Option<&str>) -> AppResult<Vec<
         Ok(items.into_iter().filter(|i| i.project_id == pid).collect())
     } else {
         Ok(items)
+    }
+}
+
+fn normalize_apk_path_key(raw: &str) -> String {
+    raw.trim().replace('\\', "/").to_lowercase()
+}
+
+fn delete_history_at_path(
+    history_path: &Path,
+    ids: &[String],
+    delete_files: bool,
+) -> AppResult<DeleteHistoryResult> {
+    if ids.is_empty() {
+        return Ok(DeleteHistoryResult {
+            deleted_records: 0,
+            deleted_files: 0,
+            missing_files: 0,
+            failed_files: Vec::new(),
+        });
+    }
+
+    let (removed, remaining) = {
+        let _lock = history_file_lock().lock().unwrap();
+        if !history_path.exists() {
+            return Ok(DeleteHistoryResult {
+                deleted_records: 0,
+                deleted_files: 0,
+                missing_files: 0,
+                failed_files: Vec::new(),
+            });
+        }
+        let items: Vec<BuildHistoryItem> = read_json_file(history_path).unwrap_or_default();
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        let mut removed = Vec::new();
+        let mut remaining = Vec::with_capacity(items.len());
+        for item in items {
+            if id_set.contains(item.id.as_str()) {
+                removed.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        if removed.is_empty() {
+            return Ok(DeleteHistoryResult {
+                deleted_records: 0,
+                deleted_files: 0,
+                missing_files: 0,
+                failed_files: Vec::new(),
+            });
+        }
+        write_json_file(history_path, &remaining)?;
+        (removed, remaining)
+    };
+
+    let mut result = DeleteHistoryResult {
+        deleted_records: removed.len(),
+        deleted_files: 0,
+        missing_files: 0,
+        failed_files: Vec::new(),
+    };
+
+    if delete_files {
+        let remaining_paths: HashSet<String> = remaining
+            .iter()
+            .filter_map(|item| {
+                let trimmed = item.apk_path.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(normalize_apk_path_key(trimmed))
+                }
+            })
+            .collect();
+
+        let mut seen_paths = HashSet::new();
+        for item in removed {
+            let trimmed = item.apk_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_apk_path_key(trimmed);
+            if !seen_paths.insert(key.clone()) || remaining_paths.contains(&key) {
+                continue;
+            }
+
+            let target = Path::new(trimmed);
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(trimmed)
+                .to_string();
+            let is_apk = target
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
+            if !is_apk {
+                result
+                    .failed_files
+                    .push(format!("{file_name} (安全限制：仅允许删除 .apk 文件)"));
+                continue;
+            }
+
+            if !target.exists() {
+                result.missing_files += 1;
+                continue;
+            }
+            if !target.is_file() {
+                result
+                    .failed_files
+                    .push(format!("{file_name} (目标不是文件)"));
+                continue;
+            }
+            match std::fs::remove_file(target) {
+                Ok(_) => result.deleted_files += 1,
+                Err(err) => result.failed_files.push(format!("{file_name} ({err})")),
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+pub fn delete_history_items(
+    state: &AppState,
+    ids: &[String],
+    delete_files: bool,
+) -> AppResult<DeleteHistoryResult> {
+    let history_path = history_file_path(state);
+    let res = delete_history_at_path(&history_path, ids, delete_files)?;
+    if res.deleted_records > 0 {
+        state.emit_state_synced("history", None);
+    }
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn sample_item(id: &str, apk_path: &Path) -> BuildHistoryItem {
+        BuildHistoryItem {
+            id: id.to_string(),
+            project_id: "proj-1".to_string(),
+            project_name: "demo".to_string(),
+            version: "v1.0.0".to_string(),
+            build_type: "release".to_string(),
+            status: "success".to_string(),
+            duration: "10.0s".to_string(),
+            size: "10 MB".to_string(),
+            time: "2026-12-07 14:00".to_string(),
+            apk_path: apk_path.to_string_lossy().to_string(),
+        }
+    }
+
+    #[test]
+    fn test_delete_history_records_only_keeps_apk_files() {
+        let dir = std::env::temp_dir().join(format!("apk_hist_test_1_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let hist_path = dir.join("history.json");
+        let apk1 = dir.join("app_1.apk");
+        let apk2 = dir.join("app_2.apk");
+        fs::write(&apk1, b"apk1").unwrap();
+        fs::write(&apk2, b"apk2").unwrap();
+
+        let items = vec![sample_item("h1", &apk1), sample_item("h2", &apk2)];
+        write_json_file(&hist_path, &items).unwrap();
+
+        let res = delete_history_at_path(&hist_path, &["h1".to_string()], false).unwrap();
+        assert_eq!(res.deleted_records, 1);
+        assert_eq!(res.deleted_files, 0);
+        assert!(apk1.exists());
+        assert!(apk2.exists());
+
+        let left: Vec<BuildHistoryItem> = read_json_file(&hist_path).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "h2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_delete_history_and_apk_files_handles_missing_and_shared_and_non_apk() {
+        let dir = std::env::temp_dir().join(format!("apk_hist_test_2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let hist_path = dir.join("history.json");
+        let apk_del = dir.join("del.apk");
+        let apk_shared = dir.join("shared.apk");
+        let apk_missing = dir.join("missing.apk");
+        let non_apk = dir.join("notes.txt");
+        fs::write(&apk_del, b"del").unwrap();
+        fs::write(&apk_shared, b"shared").unwrap();
+        fs::write(&non_apk, b"keep-txt").unwrap();
+
+        let items = vec![
+            sample_item("h_del", &apk_del),
+            sample_item("h_shared_del", &apk_shared),
+            sample_item("h_shared_keep", &apk_shared),
+            sample_item("h_missing", &apk_missing),
+            sample_item("h_non_apk", &non_apk),
+        ];
+        write_json_file(&hist_path, &items).unwrap();
+
+        let ids = vec![
+            "h_del".to_string(),
+            "h_shared_del".to_string(),
+            "h_missing".to_string(),
+            "h_non_apk".to_string(),
+        ];
+        let res = delete_history_at_path(&hist_path, &ids, true).unwrap();
+        assert_eq!(res.deleted_records, 4);
+        assert_eq!(res.deleted_files, 1);
+        assert_eq!(res.missing_files, 1);
+        assert_eq!(res.failed_files.len(), 1);
+        assert!(!apk_del.exists());
+        assert!(apk_shared.exists());
+        assert!(non_apk.exists());
+
+        let left: Vec<BuildHistoryItem> = read_json_file(&hist_path).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "h_shared_keep");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

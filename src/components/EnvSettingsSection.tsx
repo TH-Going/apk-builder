@@ -477,6 +477,9 @@ export const EnvSettingsSection: React.FC<EnvSettingsSectionProps> = ({
                 render: (_, r) => (
                   <Popconfirm
                     title={`移除 ${r.label}？`}
+                    okText="移除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
                     onConfirm={() => handleRemoveDcloudSdk(r.id)}
                   >
                     <Button type="link" danger size="small">

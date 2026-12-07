@@ -105,6 +105,7 @@ pub fn delete_project(state: &AppState, project_id: &str) -> AppResult<()> {
     if ws.exists() {
         let _ = std::fs::remove_dir_all(ws);
     }
+    keytool::invalidate_secret_cache(project_id);
     state.emit_state_synced("projects", Some(project_id.to_string()));
     Ok(())
 }

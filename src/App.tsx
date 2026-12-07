@@ -1,5 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
+  Alert,
   Button,
   Checkbox,
   ConfigProvider,
@@ -10,6 +19,7 @@ import {
   Segmented,
   Select,
   Space,
+  Spin,
   Tabs,
   Tag,
   Tooltip,
@@ -18,6 +28,7 @@ import {
   notification,
 } from "antd";
 import type { MenuProps } from "antd";
+import zhCN from "antd/locale/zh_CN";
 import {
   ClearOutlined,
   CopyOutlined,
@@ -50,21 +61,67 @@ import type {
 } from "./types";
 import { BuildPanel } from "./components/BuildPanel";
 import { computeEnvMissingCount } from "./components/EnvSettingsSection";
-import {
-  SettingsModal,
-  type SettingsSectionKey,
-} from "./components/SettingsModal";
-import { ImportProjectModal } from "./components/ImportProjectModal";
+import type { SettingsSectionKey } from "./components/SettingsModal";
 import { OverviewTab } from "./components/OverviewTab";
 import { ConfigTab } from "./components/ConfigTab";
-import { ManifestAndroidPanel } from "./components/ManifestAndroidPanel";
+import {
+  appendBuildLogs,
+  pruneBuildLogs,
+} from "./stores/buildLogStore";
 import {
   getProjectKindMeta,
   isUniAppXKind,
   matchesSdkKind,
 } from "./utils/projectKind";
 
+// 按需懒加载非首屏重组件，显著降低 WebView 首帧解析编译开销
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({
+    default: m.SettingsModal,
+  }))
+);
+const ImportProjectModal = lazy(() =>
+  import("./components/ImportProjectModal").then((m) => ({
+    default: m.ImportProjectModal,
+  }))
+);
+const ManifestAndroidPanel = lazy(() =>
+  import("./components/ManifestAndroidPanel").then((m) => ({
+    default: m.ManifestAndroidPanel,
+  }))
+);
+
 const { Title, Text } = Typography;
+
+const THEME_CONFIG = {
+  token: {
+    colorPrimary: "#1677ff",
+    borderRadius: 8,
+  },
+};
+
+const DEFENDER_DISMISSED_KEY = "apk_builder_defender_dismissed_dirs";
+
+function normalizeWinPathKey(p: string): string {
+  const s = p.trim().replace(/\//g, "\\").toLowerCase();
+  if (s.length > 3) {
+    return s.replace(/\\+$/, "");
+  }
+  return s;
+}
+
+function readDismissedDefenderDirs(): string[] {
+  try {
+    const raw = localStorage.getItem(DEFENDER_DISMISSED_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 function mapPreflightTabToSection(tab?: string): string {
   switch (tab) {
@@ -124,6 +181,16 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] =
     useState<SettingsSectionKey>("general");
+  const [dismissedDefenderDirs, setDismissedDefenderDirs] = useState<string[]>(
+    () => readDismissedDefenderDirs()
+  );
+  const [addingDefenderExcl, setAddingDefenderExcl] = useState(false);
+
+  // 抑制本窗口自己保存操作引发的 app:state-synced 冗余全量重拉
+  const selfSyncSuppressUntilRef = useRef<Record<string, number>>({});
+  const markSelfWrite = useCallback((scope: string, windowMs = 900) => {
+    selfSyncSuppressUntilRef.current[scope] = Date.now() + windowMs;
+  }, []);
 
   const openSettings = useCallback(
     (section: SettingsSectionKey = "general") => {
@@ -138,15 +205,35 @@ export default function App() {
     useState<PreflightReport | null>(null);
   const [checkingPreflight, setCheckingPreflight] = useState(false);
 
-  // 构建状态（内嵌在工作区顶部）
-  const [buildSnapshot, setBuildSnapshot] =
-    useState<BuildStatusSnapshot | null>(null);
-  const [buildLogs, setBuildLogs] = useState<BuildLogEntry[]>([]);
+  // 按 projectId 隔离多项目构建快照（彻底支持并行构建不串台；日志流完全下沉至 buildLogStore，零顶层重渲染）
+  const [buildSnapshotsByProject, setBuildSnapshotsByProject] = useState<
+    Record<string, BuildStatusSnapshot>
+  >({});
+  const [dismissedBuildIds, setDismissedBuildIds] = useState<
+    Record<string, true>
+  >({});
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) || projects[0] || null,
     [projects, activeProjectId]
   );
+
+  const activeProjectRef = useRef<ProjectConfig | null>(activeProject);
+  activeProjectRef.current = activeProject;
+  const projectsRef = useRef<ProjectConfig[]>(projects);
+  projectsRef.current = projects;
+  const settingsRef = useRef<GlobalSettings | null>(settings);
+  settingsRef.current = settings;
+
+  const activeBuildSnapshot = useMemo(() => {
+    if (!activeProject) return null;
+    const snap = buildSnapshotsByProject[activeProject.id];
+    if (!snap) return null;
+    if (dismissedBuildIds[snap.buildId] && snap.status !== "running") {
+      return null;
+    }
+    return snap;
+  }, [activeProject, buildSnapshotsByProject, dismissedBuildIds]);
 
   const refreshProjects = useCallback(async (selectId?: string) => {
     const list = await api.listProjects();
@@ -160,15 +247,17 @@ export default function App() {
     }
   }, []);
 
-  const refreshEnvAndSettings = useCallback(async () => {
-    const [s, e, m] = await Promise.all([
-      api.getSettings(),
-      api.checkEnvStatus(),
-      api.getMcpStatus(),
-    ]);
-    setSettings(s);
+  const refreshEnvStatusOnly = useCallback(async () => {
+    const e = await api.checkEnvStatus();
     setEnvStatus(e);
+  }, []);
+
+  const refreshEnvAndSettings = useCallback(async () => {
+    const [s, m] = await Promise.all([api.getSettings(), api.getMcpStatus()]);
+    setSettings(s);
     setMcpStatus(m);
+    const e = await api.checkEnvStatus();
+    setEnvStatus(e);
   }, []);
 
   const refreshHistory = useCallback(async () => {
@@ -181,30 +270,50 @@ export default function App() {
     setRecipes(r);
   }, []);
 
-  // 初始化加载全部状态
+  // 首帧挂载后立即通知后端展示窗口（不用 rAF，避免 WebView2 对隐藏窗口暂停 rAF）
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      api.windowReady().catch(() => {});
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // 初始化加载：轻量核心状态并发秒返立即可交互，环境巡检独立后台加载不阻塞首屏
   useEffect(() => {
     (async () => {
       try {
         await Promise.all([
-          refreshEnvAndSettings(),
+          api.getSettings().then(setSettings),
+          api.getMcpStatus().then(setMcpStatus),
           refreshProjects(),
           refreshRecipes(),
           refreshHistory(),
           api.listMcpCatalog().then(setMcpCatalog),
-          api.getBuildStatus().then((snap) => {
-            if (snap) setBuildSnapshot(snap);
+          api.listBuildSnapshots().then((snaps) => {
+            if (!snaps || snaps.length === 0) return;
+            const byProj: Record<string, BuildStatusSnapshot> = {};
+            for (const s of snaps) {
+              if (!byProj[s.projectId]) {
+                byProj[s.projectId] = s;
+              }
+            }
+            setBuildSnapshotsByProject(byProj);
           }),
         ]);
       } catch (err) {
         message.error(formatError(err));
       }
     })();
-  }, [refreshEnvAndSettings, refreshHistory, refreshProjects, refreshRecipes]);
 
-  // 订阅后端事件（含 MCP 修改同步与构建流式日志）
+    // 环境状态后台静默探测，不阻塞 settings 与项目列表渲染
+    refreshEnvStatusOnly().catch(() => {});
+  }, [refreshEnvStatusOnly, refreshHistory, refreshProjects, refreshRecipes]);
+
+  // 订阅后端事件（含 MCP 外部同步、批量日志流、并行构建状态更新）
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
+    const syncTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 
     const register = async <T,>(
       event: string,
@@ -218,48 +327,141 @@ export default function App() {
       }
     };
 
+    const scheduleDebouncedSync = (scope: string, task: () => void) => {
+      const suppressUntil = selfSyncSuppressUntilRef.current[scope] || 0;
+      if (Date.now() < suppressUntil) {
+        return;
+      }
+      if (syncTimers[scope]) clearTimeout(syncTimers[scope]);
+      syncTimers[scope] = setTimeout(() => {
+        delete syncTimers[scope];
+        if (!disposed) task();
+      }, 150);
+    };
+
     (async () => {
       await register<{ scope: string; entityId?: string }>(
         "app:state-synced",
         (ev) => {
           const scope = ev.payload.scope;
           if (scope === "settings" || scope === "env") {
-            refreshEnvAndSettings().catch(() => {});
+            scheduleDebouncedSync("settings", () => {
+              refreshEnvAndSettings().catch(() => {});
+            });
           } else if (scope === "projects") {
-            refreshProjects().catch(() => {});
+            scheduleDebouncedSync("projects", () => {
+              refreshProjects().catch(() => {});
+            });
           } else if (scope === "recipes") {
-            refreshRecipes().catch(() => {});
+            scheduleDebouncedSync("recipes", () => {
+              refreshRecipes().catch(() => {});
+            });
+          } else if (scope === "history") {
+            scheduleDebouncedSync("history", () => {
+              refreshHistory().catch(() => {});
+            });
           }
         }
       );
 
       await register<{
+        snapshot: BuildStatusSnapshot;
+        source?: string;
+      }>("build:started", (ev) => {
+        const snap = ev.payload.snapshot;
+        const source = ev.payload.source || snap.triggerSource;
+        setBuildSnapshotsByProject((prev) => {
+          const existing = prev[snap.projectId];
+          // 避免覆盖已推进到后续阶段的同一 buildId 快照
+          if (existing && existing.buildId === snap.buildId) {
+            return prev;
+          }
+          return { ...prev, [snap.projectId]: snap };
+        });
+        setDismissedBuildIds((prev) => {
+          if (!prev[snap.buildId]) return prev;
+          const copy = { ...prev };
+          delete copy[snap.buildId];
+          return copy;
+        });
+        if (source === "mcp") {
+          if (projectsRef.current.some((p) => p.id === snap.projectId)) {
+            setActiveProjectId(snap.projectId);
+          } else {
+            refreshProjects(snap.projectId).catch(() => {});
+          }
+          requestAnimationFrame(() => {
+            document
+              .querySelector(".workspace-body")
+              ?.scrollTo({ top: 0, behavior: "smooth" });
+          });
+          notification.info({
+            message: "AI 已派发打包任务",
+            description: `${snap.projectName} · 已通过 MCP 启动构建`,
+          });
+        }
+      });
+
+      await register<{
         buildId: string;
+        projectId?: string;
         stageIndex: number;
         stageName: string;
         progress: number;
       }>("build:stage-changed", (ev) => {
-        setBuildSnapshot((prev) =>
-          prev
-            ? {
-                ...prev,
-                buildId: ev.payload.buildId,
+        const { buildId, projectId, stageIndex, stageName, progress } =
+          ev.payload;
+        setBuildSnapshotsByProject((prev) => {
+          const targetProjId =
+            projectId ||
+            Object.keys(prev).find((pid) => prev[pid]?.buildId === buildId);
+          if (!targetProjId) return prev;
+          const existing = prev[targetProjId];
+          if (!existing || existing.buildId !== buildId) {
+            const matchedProject = projectsRef.current.find(
+              (p) => p.id === targetProjId
+            );
+            return {
+              ...prev,
+              [targetProjId]: {
+                buildId,
+                projectId: targetProjId,
+                projectName: matchedProject?.displayName || targetProjId,
                 status: "running",
-                stageIndex: ev.payload.stageIndex,
-                stageName: ev.payload.stageName,
-                progress: ev.payload.progress,
-              }
-            : prev
-        );
+                stageIndex,
+                stageName,
+                progress,
+                totalLogLines: 0,
+              },
+            };
+          }
+          return {
+            ...prev,
+            [targetProjId]: {
+              ...existing,
+              status: "running",
+              stageIndex,
+              stageName,
+              progress,
+            },
+          };
+        });
       });
 
+      // 批量日志事件直通外部 buildLogStore，完全绕开 App.tsx 的 React state，实现 0 顶层重渲染
+      await register<{
+        buildId: string;
+        projectId?: string;
+        entries: BuildLogEntry[];
+      }>("build:logs-batch", (ev) => {
+        appendBuildLogs(ev.payload.buildId, ev.payload.entries);
+      });
+
+      // 兼容单行日志事件
       await register<{ buildId: string; entry: BuildLogEntry }>(
         "build:log",
         (ev) => {
-          setBuildLogs((prev) => {
-            const next = [...prev, ev.payload.entry];
-            return next.length > 2000 ? next.slice(next.length - 2000) : next;
-          });
+          appendBuildLogs(ev.payload.buildId, [ev.payload.entry]);
         }
       );
 
@@ -267,13 +469,23 @@ export default function App() {
         "build:finished",
         (ev) => {
           const snap = ev.payload.snapshot;
-          setBuildSnapshot(snap);
+          setBuildSnapshotsByProject((prev) => {
+            const next = { ...prev, [snap.projectId]: snap };
+            pruneBuildLogs(new Set(Object.values(next).map((s) => s.buildId)));
+            return next;
+          });
+          setDismissedBuildIds((prev) => {
+            if (!prev[snap.buildId]) return prev;
+            const copy = { ...prev };
+            delete copy[snap.buildId];
+            return copy;
+          });
           refreshHistory().catch(() => {});
           refreshProjects().catch(() => {});
           if (snap.status === "success" && snap.resultApk) {
             notification.success({
               message: "APK 打包完成",
-              description: snap.resultApk.fileName,
+              description: `${snap.projectName} · ${snap.resultApk.fileName}`,
             });
           } else if (snap.status === "failed") {
             notification.error({
@@ -287,30 +499,34 @@ export default function App() {
 
     return () => {
       disposed = true;
+      Object.values(syncTimers).forEach((t) => clearTimeout(t));
       unlisteners.forEach((fn) => fn());
     };
   }, [refreshEnvAndSettings, refreshHistory, refreshProjects, refreshRecipes]);
 
-  const patchProject = useCallback(
-    (partial: Partial<ProjectConfig>) => {
-      if (!activeProject) return;
-      setProjects((prev) =>
-        prev.map((p) => (p.id === activeProject.id ? { ...p, ...partial } : p))
-      );
-    },
-    [activeProject]
-  );
-
-  const saveProjectImmediate = useCallback(async (proj: ProjectConfig) => {
-    const saved = await api.saveProject(proj);
-    setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-    return saved;
+  const patchProject = useCallback((partial: Partial<ProjectConfig>) => {
+    const cur = activeProjectRef.current;
+    if (!cur) return;
+    setProjects((prev) =>
+      prev.map((p) => (p.id === cur.id ? { ...p, ...partial } : p))
+    );
   }, []);
+
+  const saveProjectImmediate = useCallback(
+    async (proj: ProjectConfig) => {
+      markSelfWrite("projects");
+      const saved = await api.saveProject(proj);
+      setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
+      return saved;
+    },
+    [markSelfWrite]
+  );
 
   const patchAndSaveProject = useCallback(
     async (partial: Partial<ProjectConfig>) => {
-      if (!activeProject) return;
-      const merged = { ...activeProject, ...partial };
+      const cur = activeProjectRef.current;
+      if (!cur) return;
+      const merged = { ...cur, ...partial };
       setProjects((prev) =>
         prev.map((p) => (p.id === merged.id ? merged : p))
       );
@@ -320,24 +536,24 @@ export default function App() {
         message.error(formatError(err));
       }
     },
-    [activeProject, saveProjectImmediate]
+    [saveProjectImmediate]
   );
 
-  const handleSyncManifest = async () => {
-    if (!activeProject || syncingManifest) return;
+  const handleSyncManifest = useCallback(async () => {
+    const cur = activeProjectRef.current;
+    if (!cur || syncingManifest) return;
     setSyncingManifest(true);
     try {
-      await api.saveProject(activeProject);
-      const draft = await api.inspectProjectResource(activeProject.id);
+      markSelfWrite("projects");
+      await api.saveProject(cur);
+      const draft = await api.inspectProjectResource(cur.id);
       const shouldFillPkg =
-        !activeProject.applicationId.trim() ||
-        activeProject.applicationId.trim().startsWith("com.corp.");
+        !cur.applicationId.trim() ||
+        cur.applicationId.trim().startsWith("com.corp.");
       const nextProjectKind =
-        draft.projectKind || activeProject.projectKind || "uniapp";
-      const allSdks = settings?.dcloudSdks || [];
-      const currentSdk = allSdks.find(
-        (s) => s.id === activeProject.sdkProfileId
-      );
+        draft.projectKind || cur.projectKind || "uniapp";
+      const allSdks = settingsRef.current?.dcloudSdks || [];
+      const currentSdk = allSdks.find((s) => s.id === cur.sdkProfileId);
       const keepCurrentSdk =
         currentSdk && matchesSdkKind(nextProjectKind, currentSdk.sdkKind);
       const fallbackSdk = keepCurrentSdk
@@ -345,13 +561,13 @@ export default function App() {
         : allSdks.find((s) => matchesSdkKind(nextProjectKind, s.sdkKind));
 
       const nextProj: ProjectConfig = {
-        ...activeProject,
+        ...cur,
         projectKind: nextProjectKind,
         sdkProfileId: keepCurrentSdk
-          ? activeProject.sdkProfileId
+          ? cur.sdkProfileId
           : fallbackSdk?.id || "",
         ...(fallbackSdk && !keepCurrentSdk
-          ? { compileSdk: fallbackSdk.defaultCompileSdk || activeProject.compileSdk }
+          ? { compileSdk: fallbackSdk.defaultCompileSdk || cur.compileSdk }
           : {}),
         appId: draft.appId,
         appName: draft.appName,
@@ -365,8 +581,8 @@ export default function App() {
         abiFilters:
           draft.abiFilters && draft.abiFilters.length > 0
             ? draft.abiFilters
-            : activeProject.abiFilters,
-        uts: { ...activeProject.uts, detectedModules: draft.utsDetected },
+            : cur.abiFilters,
+        uts: { ...cur.uts, detectedModules: draft.utsDetected },
       };
       const saved = await saveProjectImmediate(nextProj);
       message.success(
@@ -377,58 +593,154 @@ export default function App() {
     } finally {
       setSyncingManifest(false);
     }
-  };
+  }, [markSelfWrite, saveProjectImmediate, syncingManifest]);
 
-  const startBuildNow = async (projectId: string) => {
+  const startBuildNow = useCallback(async (projectId: string) => {
     setPreflightBlockModal(null);
-    setBuildLogs([]);
     try {
       const snap = await api.startBuild(projectId);
-      setBuildSnapshot(snap);
+      setBuildSnapshotsByProject((prev) => {
+        if (prev[snap.projectId]?.buildId === snap.buildId) {
+          return prev;
+        }
+        return { ...prev, [snap.projectId]: snap };
+      });
+      setDismissedBuildIds((prev) => {
+        if (!prev[snap.buildId]) return prev;
+        const copy = { ...prev };
+        delete copy[snap.buildId];
+        return copy;
+      });
     } catch (err) {
       message.error(formatError(err));
     }
-  };
+  }, []);
 
   // 静默预检触发打包：全绿无提醒时直接开打，发现错误或提醒时弹窗
-  const handleTriggerBuild = async () => {
-    if (!activeProject || checkingPreflight) return;
+  const handleTriggerBuild = useCallback(async () => {
+    const cur = activeProjectRef.current;
+    if (!cur || checkingPreflight) return;
     setCheckingPreflight(true);
     try {
-      await saveProjectImmediate(activeProject);
-      const report = await api.preflightCheck(activeProject.id);
+      await saveProjectImmediate(cur);
+      const report = await api.preflightCheck(cur.id);
       if (!report.passed || report.hasWarnings) {
         setPreflightBlockModal(report);
         return;
       }
-      await startBuildNow(activeProject.id);
+      await startBuildNow(cur.id);
     } catch (err) {
       message.error(formatError(err));
     } finally {
       setCheckingPreflight(false);
     }
-  };
+  }, [checkingPreflight, saveProjectImmediate, startBuildNow]);
 
-  const handleCancelBuild = async () => {
+  const handleCancelBuild = useCallback(async (buildId?: string) => {
     try {
-      await api.cancelBuild(buildSnapshot?.buildId);
+      await api.cancelBuild(buildId);
       message.warning("已请求中止构建并清理子进程树");
     } catch (err) {
       message.error(formatError(err));
     }
-  };
+  }, []);
 
-  const jumpToConfigSection = (sectionId: string) => {
-    if (sectionId === "env") {
-      openSettings("env");
-      return;
+  const jumpToConfigSection = useCallback(
+    (sectionId: string) => {
+      if (sectionId === "env") {
+        openSettings("env");
+        return;
+      }
+      setWorkspaceTab("config");
+      setTimeout(() => {
+        const el = document.getElementById(sectionId);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 80);
+    },
+    [openSettings]
+  );
+
+  const handleCloseBuildPanel = useCallback(() => {
+    if (!activeBuildSnapshot) return;
+    setDismissedBuildIds((prev) => ({
+      ...prev,
+      [activeBuildSnapshot.buildId]: true,
+    }));
+  }, [activeBuildSnapshot]);
+
+  const handleOpenNetworkSettings = useCallback(() => {
+    openSettings("network");
+  }, [openSettings]);
+
+  const handleCleanActiveWorkspace = useCallback(async () => {
+    const cur = activeProjectRef.current;
+    if (!cur) return;
+    try {
+      await api.cleanWorkspace(cur.id);
+      message.success("已清理当前项目的 Gradle 缓存");
+    } catch (err) {
+      message.error(formatError(err));
     }
-    setWorkspaceTab("config");
-    setTimeout(() => {
-      const el = document.getElementById(sectionId);
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 80);
-  };
+  }, []);
+
+  const handleSaveProjectProp = useCallback(
+    async (proj: ProjectConfig) => {
+      await saveProjectImmediate(proj);
+    },
+    [saveProjectImmediate]
+  );
+
+  const handleReloadRecipes = useCallback(async () => {
+    markSelfWrite("recipes");
+    const list = await api.reloadRecipes();
+    setRecipes(list);
+  }, [markSelfWrite]);
+
+  const handleGoManifestTab = useCallback(() => {
+    setWorkspaceTab("manifest");
+  }, []);
+
+  const defenderStatus = envStatus?.defenderStatus ?? null;
+  const showDefenderBanner = Boolean(
+    defenderStatus?.supported &&
+      defenderStatus.realtimeEnabled &&
+      !defenderStatus.excluded &&
+      !dismissedDefenderDirs.includes(
+        normalizeWinPathKey(defenderStatus.targetDir)
+      )
+  );
+
+  const handleQuickAddDefenderExclusion = useCallback(async () => {
+    setAddingDefenderExcl(true);
+    try {
+      const res = await api.addDefenderExclusion();
+      await refreshEnvStatusOnly();
+      if (res.excluded) {
+        message.success(
+          "已将缓存目录加入 Windows Defender 排除列表，首次构建将显著提速"
+        );
+      }
+    } catch (err) {
+      message.error(formatError(err));
+    } finally {
+      setAddingDefenderExcl(false);
+    }
+  }, [refreshEnvStatusOnly]);
+
+  const handleDismissDefenderBanner = useCallback(() => {
+    const key = normalizeWinPathKey(defenderStatus?.targetDir || "");
+    if (!key) return;
+    setDismissedDefenderDirs((prev) => {
+      if (prev.includes(key)) return prev;
+      const next = [...prev, key];
+      try {
+        localStorage.setItem(DEFENDER_DISMISSED_KEY, JSON.stringify(next));
+      } catch {
+        // 忽略存储配额异常
+      }
+      return next;
+    });
+  }, [defenderStatus?.targetDir]);
 
   const envMissingCount = useMemo(
     () => computeEnvMissingCount(envStatus, settings),
@@ -448,103 +760,128 @@ export default function App() {
     [activeProject?.projectKind]
   );
 
-  const filteredProjects = projects.filter(
-    (p) =>
-      p.displayName.toLowerCase().includes(searchText.toLowerCase()) ||
-      p.applicationId.toLowerCase().includes(searchText.toLowerCase())
+  const filteredProjects = useMemo(() => {
+    const kw = searchText.trim().toLowerCase();
+    if (!kw) return projects;
+    return projects.filter(
+      (p) =>
+        p.displayName.toLowerCase().includes(kw) ||
+        p.applicationId.toLowerCase().includes(kw)
+    );
+  }, [projects, searchText]);
+
+  const isActiveProjectRunning = activeBuildSnapshot?.status === "running";
+
+  const moreMenuItems: MenuProps["items"] = useMemo(
+    () => [
+      {
+        key: "dup",
+        icon: <CopyOutlined />,
+        label: "复制项目配置",
+        onClick: async () => {
+          const cur = activeProjectRef.current;
+          if (!cur) return;
+          try {
+            markSelfWrite("projects");
+            const dup = await api.duplicateProject(cur.id);
+            await refreshProjects(dup.id);
+            message.success("已复制项目");
+          } catch (err) {
+            message.error(formatError(err));
+          }
+        },
+      },
+      {
+        key: "relocate",
+        icon: <FolderOpenOutlined />,
+        label: "重新定位源码目录",
+        onClick: async () => {
+          const cur = activeProjectRef.current;
+          if (!cur) return;
+          try {
+            const dir = await api.pickDirectory("选择迁移后的本地项目源码目录");
+            if (!dir) return;
+            markSelfWrite("projects");
+            const updated = await api.relocateProjectDirectory(cur.id, dir);
+            setProjects((prev) =>
+              prev.map((p) => (p.id === updated.id ? updated : p))
+            );
+            message.success("已重新绑定源码目录");
+          } catch (err) {
+            message.error(formatError(err));
+          }
+        },
+      },
+      {
+        key: "clean",
+        icon: <ClearOutlined />,
+        label: "清理 Gradle 工作区缓存",
+        onClick: handleCleanActiveWorkspace,
+      },
+      { type: "divider" },
+      {
+        key: "del",
+        danger: true,
+        icon: <DeleteOutlined />,
+        label: "删除项目",
+        onClick: () => {
+          const cur = activeProjectRef.current;
+          if (!cur) return;
+          Modal.confirm({
+            title: `确定删除「${cur.displayName}」？`,
+            content: "仅删除打包配置与缓存工作区，不会影响本地源码目录。",
+            okText: "删除",
+            okButtonProps: { danger: true },
+            cancelText: "取消",
+            onOk: async () => {
+              try {
+                markSelfWrite("projects");
+                await api.deleteProject(cur.id);
+                await refreshProjects();
+                message.success("已删除项目");
+              } catch (err) {
+                message.error(formatError(err));
+              }
+            },
+          });
+        },
+      },
+    ],
+    [handleCleanActiveWorkspace, markSelfWrite, refreshProjects]
   );
 
-  const isRunning = buildSnapshot?.status === "running";
-
-  const moreMenuItems: MenuProps["items"] = [
-    {
-      key: "dup",
-      icon: <CopyOutlined />,
-      label: "复制项目配置",
-      onClick: async () => {
-        if (!activeProject) return;
-        try {
-          const dup = await api.duplicateProject(activeProject.id);
-          await refreshProjects(dup.id);
-          message.success("已复制项目");
-        } catch (err) {
-          message.error(formatError(err));
+  const defenderBanner =
+    showDefenderBanner && defenderStatus ? (
+      <Alert
+        type="warning"
+        showIcon
+        style={{ marginBottom: 14, borderRadius: 10 }}
+        message={`Windows Defender 正在实时扫描缓存目录（${defenderStatus.targetDir}），会导致首次编译变慢 1~2 倍`}
+        action={
+          <Space size={6}>
+            <Button
+              size="small"
+              type="primary"
+              icon={<ThunderboltOutlined />}
+              loading={addingDefenderExcl}
+              onClick={handleQuickAddDefenderExclusion}
+            >
+              一键自动排除
+            </Button>
+            <Button
+              size="small"
+              type="text"
+              onClick={handleDismissDefenderBanner}
+            >
+              不再提示
+            </Button>
+          </Space>
         }
-      },
-    },
-    {
-      key: "relocate",
-      icon: <FolderOpenOutlined />,
-      label: "重新定位源码目录",
-      onClick: async () => {
-        if (!activeProject) return;
-        try {
-          const dir = await api.pickDirectory("选择迁移后的本地项目源码目录");
-          if (!dir) return;
-          const updated = await api.relocateProjectDirectory(
-            activeProject.id,
-            dir
-          );
-          setProjects((prev) =>
-            prev.map((p) => (p.id === updated.id ? updated : p))
-          );
-          message.success("已重新绑定源码目录");
-        } catch (err) {
-          message.error(formatError(err));
-        }
-      },
-    },
-    {
-      key: "clean",
-      icon: <ClearOutlined />,
-      label: "清理 Gradle 工作区缓存",
-      onClick: async () => {
-        if (!activeProject) return;
-        try {
-          await api.cleanWorkspace(activeProject.id);
-          message.success("已清理当前项目的 Gradle 缓存");
-        } catch (err) {
-          message.error(formatError(err));
-        }
-      },
-    },
-    { type: "divider" },
-    {
-      key: "del",
-      danger: true,
-      icon: <DeleteOutlined />,
-      label: "删除项目",
-      onClick: () => {
-        if (!activeProject) return;
-        Modal.confirm({
-          title: `确定删除「${activeProject.displayName}」？`,
-          content: "仅删除打包配置与缓存工作区，不会影响本地源码目录。",
-          okText: "删除",
-          okButtonProps: { danger: true },
-          cancelText: "取消",
-          onOk: async () => {
-            try {
-              await api.deleteProject(activeProject.id);
-              await refreshProjects();
-              message.success("已删除项目");
-            } catch (err) {
-              message.error(formatError(err));
-            }
-          },
-        });
-      },
-    },
-  ];
+      />
+    ) : null;
 
   return (
-    <ConfigProvider
-      theme={{
-        token: {
-          colorPrimary: "#1677ff",
-          borderRadius: 8,
-        },
-      }}
-    >
+    <ConfigProvider locale={zhCN} theme={THEME_CONFIG}>
       <div className="app-shell">
         {/* ==================== 左侧窄栏：项目列表 + 环境/设置入口 ==================== */}
         <aside className="app-sidebar">
@@ -598,8 +935,8 @@ export default function App() {
             ) : (
               filteredProjects.map((proj) => {
                 const isActive = activeProject && proj.id === activeProject.id;
-                const isProjBuilding =
-                  isRunning && buildSnapshot?.projectId === proj.id;
+                const projBuild = buildSnapshotsByProject[proj.id];
+                const isProjBuilding = projBuild?.status === "running";
                 const ready = isProjectQuickReady(proj, settings);
                 return (
                   <div
@@ -637,7 +974,9 @@ export default function App() {
                       </div>
                     </div>
                     {isProjBuilding && (
-                      <Tooltip title="正在构建中">
+                      <Tooltip
+                        title={`正在构建 (${projBuild?.progress || 0}%)`}
+                      >
                         <LoadingOutlined
                           spin
                           style={{
@@ -708,19 +1047,29 @@ export default function App() {
               style={{
                 flex: 1,
                 display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
+                flexDirection: "column",
+                padding: "16px 24px 0",
               }}
             >
-              <Empty description="从本地导入一个 uni-app 项目即可开始离线打包">
-                <Button
-                  type="primary"
-                  icon={<FolderAddOutlined />}
-                  onClick={() => setImportModalOpen(true)}
-                >
-                  选择本地目录导入项目
-                </Button>
-              </Empty>
+              {defenderBanner}
+              <div
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Empty description="从本地导入一个 uni-app 项目即可开始离线打包">
+                  <Button
+                    type="primary"
+                    icon={<FolderAddOutlined />}
+                    onClick={() => setImportModalOpen(true)}
+                  >
+                    选择本地目录导入项目
+                  </Button>
+                </Empty>
+              </div>
             </div>
           ) : (
             <>
@@ -786,11 +1135,13 @@ export default function App() {
                       >
                         <Button icon={<EllipsisOutlined />} />
                       </Dropdown>
-                      {isRunning ? (
+                      {isActiveProjectRunning ? (
                         <Button
                           danger
                           icon={<StopOutlined />}
-                          onClick={handleCancelBuild}
+                          onClick={() =>
+                            handleCancelBuild(activeBuildSnapshot?.buildId)
+                          }
                         >
                           停止构建
                         </Button>
@@ -849,23 +1200,15 @@ export default function App() {
               {/* 主滚动区 */}
               <div className="workspace-body">
                 <div className="workspace-inner">
-                  {/* 按需展开的构建进度/结果/日志面板 */}
+                  {defenderBanner}
+
+                  {/* 按项目隔离、零顶层日志重渲染的构建面板 */}
                   <BuildPanel
-                    snapshot={buildSnapshot}
-                    logs={buildLogs}
-                    onClose={() => setBuildSnapshot(null)}
-                    onClearLogs={() => setBuildLogs([])}
+                    snapshot={activeBuildSnapshot}
+                    onClose={handleCloseBuildPanel}
                     onCancelBuild={handleCancelBuild}
-                    onOpenSettings={() => openSettings("network")}
-                    onCleanWorkspace={async () => {
-                      if (!activeProject) return;
-                      try {
-                        await api.cleanWorkspace(activeProject.id);
-                        message.success("已清理当前项目的 Gradle 缓存");
-                      } catch (err) {
-                        message.error(formatError(err));
-                      }
-                    }}
+                    onOpenSettings={handleOpenNetworkSettings}
+                    onCleanWorkspace={handleCleanActiveWorkspace}
                   />
 
                   {workspaceTab === "overview" && (
@@ -876,6 +1219,7 @@ export default function App() {
                       syncingManifest={syncingManifest}
                       onSyncManifest={handleSyncManifest}
                       onJumpToConfigSection={jumpToConfigSection}
+                      onHistoryChanged={refreshHistory}
                     />
                   )}
 
@@ -886,28 +1230,31 @@ export default function App() {
                       recipes={recipes}
                       syncingManifest={syncingManifest}
                       onPatchProject={patchProject}
-                      onSaveProject={async (proj) => {
-                        await saveProjectImmediate(proj);
-                      }}
+                      onSaveProject={handleSaveProjectProp}
                       onSyncManifest={handleSyncManifest}
-                      onReloadRecipes={async () => {
-                        const list = await api.reloadRecipes();
-                        setRecipes(list);
-                      }}
-                      onGoManifestTab={() => setWorkspaceTab("manifest")}
+                      onReloadRecipes={handleReloadRecipes}
+                      onGoManifestTab={handleGoManifestTab}
                     />
                   )}
 
                   {workspaceTab === "manifest" && (
-                    <ManifestAndroidPanel
-                      key={activeProject.id}
-                      project={activeProject}
-                      onProjectUpdated={(saved) =>
-                        setProjects((prev) =>
-                          prev.map((p) => (p.id === saved.id ? saved : p))
-                        )
+                    <Suspense
+                      fallback={
+                        <div style={{ padding: 48, textAlign: "center" }}>
+                          <Spin />
+                        </div>
                       }
-                    />
+                    >
+                      <ManifestAndroidPanel
+                        key={activeProject.id}
+                        project={activeProject}
+                        onProjectUpdated={(saved) =>
+                          setProjects((prev) =>
+                            prev.map((p) => (p.id === saved.id ? saved : p))
+                          )
+                        }
+                      />
+                    </Suspense>
                   )}
                 </div>
               </div>
@@ -916,47 +1263,55 @@ export default function App() {
         </main>
       </div>
 
-      {/* ==================== 弹窗 ==================== */}
-      {settings && (
-        <SettingsModal
-          open={settingsOpen}
-          initialSection={settingsSection}
-          onClose={() => setSettingsOpen(false)}
-          settings={settings}
-          envStatus={envStatus}
-          envMissingCount={envMissingCount}
-          mcpStatus={mcpStatus}
-          mcpCatalog={mcpCatalog}
-          activeProject={activeProject}
-          onRefreshEnv={refreshEnvAndSettings}
-          onSaveSettings={async (next) => {
-            const saved = await api.saveSettings(next);
-            setSettings(saved);
-            const [e, m] = await Promise.all([
-              api.checkEnvStatus(),
-              api.getMcpStatus(),
-            ]);
-            setEnvStatus(e);
-            setMcpStatus(m);
-          }}
-          onToggleMcp={async (enabled, port) => {
-            const st = await api.toggleMcpService(enabled, port);
-            setMcpStatus(st);
-            setSettings(await api.getSettings());
-          }}
-        />
+      {/* ==================== 懒加载弹窗 ==================== */}
+      {settings && settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialSection={settingsSection}
+            onClose={() => setSettingsOpen(false)}
+            settings={settings}
+            envStatus={envStatus}
+            envMissingCount={envMissingCount}
+            mcpStatus={mcpStatus}
+            mcpCatalog={mcpCatalog}
+            activeProject={activeProject}
+            onRefreshEnv={refreshEnvAndSettings}
+            onSaveSettings={async (next) => {
+              markSelfWrite("settings");
+              const saved = await api.saveSettings(next);
+              setSettings(saved);
+              const [e, m] = await Promise.all([
+                api.checkEnvStatus(),
+                api.getMcpStatus(),
+              ]);
+              setEnvStatus(e);
+              setMcpStatus(m);
+            }}
+            onToggleMcp={async (enabled, port) => {
+              markSelfWrite("settings");
+              const st = await api.toggleMcpService(enabled, port);
+              setMcpStatus(st);
+              setSettings(await api.getSettings());
+            }}
+          />
+        </Suspense>
       )}
 
-      <ImportProjectModal
-        open={importModalOpen}
-        onClose={() => setImportModalOpen(false)}
-        sdkProfiles={settings?.dcloudSdks || []}
-        onCreated={(saved) => {
-          setProjects((prev) => [saved, ...prev]);
-          setActiveProjectId(saved.id);
-          setWorkspaceTab("config");
-        }}
-      />
+      {importModalOpen && (
+        <Suspense fallback={null}>
+          <ImportProjectModal
+            open={importModalOpen}
+            onClose={() => setImportModalOpen(false)}
+            sdkProfiles={settings?.dcloudSdks || []}
+            onCreated={(saved) => {
+              setProjects((prev) => [saved, ...prev]);
+              setActiveProjectId(saved.id);
+              setWorkspaceTab("config");
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* 静默预检：仅发现阻塞项或版本不对齐提醒时弹窗 */}
       <Modal

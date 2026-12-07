@@ -70,6 +70,8 @@ pub struct BuildStatusSnapshot {
     pub result_apk: Option<BuildArtifactResult>,
     pub diagnosis: Option<BuildDiagnosis>,
     pub total_log_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_source: Option<String>, // "ui" | "mcp"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +87,15 @@ pub struct BuildHistoryItem {
     pub size: String,
     pub time: String,
     pub apk_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteHistoryResult {
+    pub deleted_records: usize,
+    pub deleted_files: usize,
+    pub missing_files: usize,
+    pub failed_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

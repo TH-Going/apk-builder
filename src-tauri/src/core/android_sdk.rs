@@ -2,11 +2,10 @@ use crate::error::{AppError, AppResult};
 use crate::models::env::AndroidComponentStatus;
 use crate::models::settings::GlobalSettings;
 use crate::utils::paths::ensure_dir;
-use crate::utils::process::new_hidden_command;
+use crate::utils::process::{new_hidden_command, run_streaming_command};
 use futures_util::StreamExt;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 const CMDLINE_TOOLS_WIN_URL: &str =
     "https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip";
@@ -129,34 +128,44 @@ where
 
     let total_bytes = resp.content_length().unwrap_or(143_000_000);
     let tmp_zip = target_sdk_dir.join("cmdline-tools-download.zip.tmp");
-    let mut file = std::fs::File::create(&tmp_zip)?;
 
-    let mut downloaded: u64 = 0;
-    let mut last_pct: u8 = 0;
-    let mut stream = resp.bytes_stream();
+    let download_res: AppResult<()> = async {
+        let raw_file = tokio::fs::File::create(&tmp_zip).await?;
+        let mut file = BufWriter::with_capacity(256 * 1024, raw_file);
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            AppError::coded("CMDLINE_DOWNLOAD_FAILED", format!("下载中断: {e}"), None, None)
-        })?;
-        file.write_all(&chunk)?;
-        downloaded += chunk.len() as u64;
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 0;
+        let mut stream = resp.bytes_stream();
 
-        let pct = ((downloaded as f64 / total_bytes as f64) * 80.0).min(80.0) as u8;
-        if pct >= last_pct + 2 || pct == 80 {
-            last_pct = pct;
-            on_progress(
-                pct,
-                format!(
-                    "正在下载 Command-line Tools ({:.1} MB / {:.1} MB)",
-                    downloaded as f64 / 1_048_576.0,
-                    total_bytes as f64 / 1_048_576.0
-                ),
-            );
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                AppError::coded("CMDLINE_DOWNLOAD_FAILED", format!("下载中断: {e}"), None, None)
+            })?;
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+
+            let pct = ((downloaded as f64 / total_bytes as f64) * 80.0).min(80.0) as u8;
+            if pct >= last_pct + 2 || pct == 80 {
+                last_pct = pct;
+                on_progress(
+                    pct,
+                    format!(
+                        "正在下载 Command-line Tools ({:.1} MB / {:.1} MB)",
+                        downloaded as f64 / 1_048_576.0,
+                        total_bytes as f64 / 1_048_576.0
+                    ),
+                );
+            }
         }
+        file.flush().await?;
+        Ok(())
     }
-    file.flush()?;
-    drop(file);
+    .await;
+
+    if let Err(err) = download_res {
+        let _ = std::fs::remove_file(&tmp_zip);
+        return Err(err);
+    }
 
     on_progress(84, "下载完成，正在解压至 cmdline-tools/latest ...".to_string());
 
@@ -288,33 +297,24 @@ where
     args.extend(components.iter().cloned());
 
     let mut cmd = new_hidden_command("cmd.exe");
-    cmd.args(&args)
-        .envs(envs)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"y\ny\ny\ny\ny\ny\ny\ny\n").await;
-    }
+    cmd.args(&args).envs(envs);
 
     let mut err_buf = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let mut reader = BufReader::new(out).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            on_log("stdout".to_string(), line);
-        }
-    }
-    if let Some(err) = child.stderr.take() {
-        let mut reader = BufReader::new(err).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            err_buf.push(line.clone());
-            on_log("stderr".to_string(), line);
-        }
-    }
-
-    let status = child.wait().await?;
+    let status = run_streaming_command(
+        cmd,
+        Some(b"y\ny\ny\ny\ny\ny\ny\ny\n"),
+        None,
+        None,
+        |is_err, line| {
+            if is_err {
+                err_buf.push(line.clone());
+                on_log("stderr".to_string(), line);
+            } else {
+                on_log("stdout".to_string(), line);
+            }
+        },
+    )
+    .await?;
     if !status.success() {
         return Err(AppError::coded(
             "SDKMANAGER_FAILED",

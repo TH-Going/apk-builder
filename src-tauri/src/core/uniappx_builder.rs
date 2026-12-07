@@ -4,9 +4,15 @@ use crate::core::uni_compiler;
 use crate::error::{AppError, AppResult};
 use crate::models::project::{ProjectConfig, ResourceSource};
 use crate::models::settings::{DcloudSdkProfile, GlobalSettings};
-use crate::utils::paths::{copy_dir_recursive, ensure_dir, parse_jsonc_str};
-use std::collections::{BTreeSet, HashMap};
+use crate::utils::paths::{
+    compute_source_tree_fingerprint, copy_dir_recursive, ensure_dir, parse_jsonc_str,
+    render_optimized_gradle_properties, sync_dir_incremental, sync_files_map_incremental,
+    sync_gradle_wrapper_properties, write_if_changed,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 /// 蒸汽模式（Vapor）官方 25 个核心基础 AAR 前缀
@@ -623,6 +629,8 @@ pub async fn prepare_uniappx_resources<F>(
     sdk: &DcloudSdkProfile,
     workspace_dir: &Path,
     runtime_envs: &HashMap<String, String>,
+    cancel_token: Option<&CancellationToken>,
+    child_pid_slot: Option<&Arc<Mutex<Option<u32>>>>,
     mut on_log: F,
 ) -> AppResult<PreparedUniAppXResources>
 where
@@ -635,8 +643,19 @@ where
         .join("main")
         .join("assets")
         .join("apps");
-    if dst_apps_dir.exists() {
-        std::fs::remove_dir_all(&dst_apps_dir)?;
+    ensure_dir(&dst_apps_dir)?;
+    if let Ok(entries) = std::fs::read_dir(&dst_apps_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name != project.app_id {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
     }
     let dst_www = dst_apps_dir.join(&project.app_id).join("www");
     ensure_dir(&dst_www)?;
@@ -653,12 +672,12 @@ where
                     p.display()
                 )));
             };
-            copy_dir_recursive(&www, &dst_www, &[".git", "node_modules", ".uniappx"])?;
+            sync_dir_incremental(&www, &dst_www, &[".git", "node_modules", ".uniappx"], false)?;
             kt_src_dir = kt;
             uni_modules_dir = mods;
             on_log(
                 "info",
-                format!("  已加载 uni-app x 导出资源目录: {}", www.display()),
+                format!("  已差量加载 uni-app x 导出资源目录: {}", www.display()),
             );
         }
         ResourceSource::HBuilderXProject { project_dir, .. }
@@ -679,28 +698,51 @@ where
                         www.display()
                     ),
                 );
-                copy_dir_recursive(&www, &dst_www, &[".git", "node_modules", ".uniappx"])?;
+                sync_dir_incremental(&www, &dst_www, &[".git", "node_modules", ".uniappx"], false)?;
                 kt_src_dir = kt;
                 uni_modules_dir = mods;
             } else if let Some(compiler) =
                 uni_compiler::resolve_uniappx_compiler(settings, Some(runtime_envs))
             {
                 let stage_dir = workspace_dir.join(".uniappx-stage");
-                uni_compiler::compile_uniappx_headless(
-                    &compiler,
-                    &pdir,
-                    &stage_dir,
-                    is_vapor,
-                    runtime_envs,
-                    &mut on_log,
-                )
-                .await?;
+                let fp_file = workspace_dir.join(".frontend-stage-fp");
+                let fp_key = format!(
+                    "uniappx|vapor={is_vapor}|compiler={}",
+                    compiler.compiler_dir.display()
+                );
+                let current_fp = compute_source_tree_fingerprint(&pdir, &fp_key);
+                let prev_fp = std::fs::read_to_string(&fp_file).unwrap_or_default();
+                let stage_valid = stage_dir.join("manifest.json").exists()
+                    || stage_dir.join("app-service.js").exists()
+                    || stage_dir.join(".uniappx").exists();
 
-                // 拷贝前端产物到 assets/apps/<appid>/www（过滤 .uniappx 源码目录避免冗余打进 APK）
-                copy_dir_recursive(
+                if prev_fp.trim() == current_fp && stage_valid {
+                    on_log(
+                        "info",
+                        "  源码树未变化，命中前端无头编译缓存，跳过重复编译（改任意源码文件即自动重新编译）"
+                            .to_string(),
+                    );
+                } else {
+                    uni_compiler::compile_uniappx_headless(
+                        &compiler,
+                        &pdir,
+                        &stage_dir,
+                        is_vapor,
+                        runtime_envs,
+                        cancel_token,
+                        child_pid_slot,
+                        &mut on_log,
+                    )
+                    .await?;
+                    let _ = std::fs::write(&fp_file, &current_fp);
+                }
+
+                // 差量拷贝前端产物到 assets/apps/<appid>/www（过滤 .uniappx 源码目录避免冗余打进 APK）
+                sync_dir_incremental(
                     &stage_dir,
                     &dst_www,
                     &[".git", "node_modules", ".uniappx"],
+                    false,
                 )?;
 
                 // VDOM 模式：优先定位本次编译生成的 .uniappx/android/src
@@ -856,6 +898,89 @@ fn find_gradle_wrapper_source(sdk_root: &Path, settings: &GlobalSettings) -> Opt
     None
 }
 
+/// 快速预初始化 uni-app x 工作区 Gradle Wrapper 与 `gradle.properties`，
+/// 供 Stage 1 前端无头编译期间并发预热匹配配置的 Gradle Daemon
+pub fn preinit_gradle_wrapper_and_props(
+    workspace_dir: &Path,
+    settings: &GlobalSettings,
+    sdk: &DcloudSdkProfile,
+) -> AppResult<bool> {
+    ensure_dir(workspace_dir)?;
+    let sdk_root = PathBuf::from(&sdk.sdk_root);
+    let wrapper_jar_ok = workspace_dir
+        .join("gradle")
+        .join("wrapper")
+        .join("gradle-wrapper.jar")
+        .exists();
+    if !workspace_dir.join("gradlew.bat").exists() || !wrapper_jar_ok {
+        if let Some(wrapper_root) = find_gradle_wrapper_source(&sdk_root, settings) {
+            for f in ["gradlew", "gradlew.bat"] {
+                if wrapper_root.join(f).exists() {
+                    let _ = std::fs::copy(wrapper_root.join(f), workspace_dir.join(f));
+                }
+            }
+            let _ = copy_dir_recursive(
+                &wrapper_root.join("gradle").join("wrapper"),
+                &workspace_dir.join("gradle").join("wrapper"),
+                &[],
+            );
+        }
+    }
+    if !workspace_dir.join("gradlew.bat").exists()
+        || !workspace_dir
+            .join("gradle")
+            .join("wrapper")
+            .join("gradle-wrapper.jar")
+            .exists()
+    {
+        return Ok(false);
+    }
+
+    sync_gradle_wrapper_properties(
+        workspace_dir,
+        &sdk.gradle_version,
+        settings.network.use_gradle_mirror,
+    )?;
+    let is_vapor = sdk.sdk_kind == "uniappx_vapor";
+    let gradle_props = render_optimized_gradle_properties(!is_vapor, true);
+    write_if_changed(&workspace_dir.join("gradle.properties"), gradle_props)?;
+    Ok(true)
+}
+
+/// 快速判断本次构建是否真正需要执行耗时数秒的无头前端编译（命中源码缓存时跳过 Daemon 预热）
+pub fn will_run_headless_frontend_build(
+    project: &ProjectConfig,
+    settings: &GlobalSettings,
+    sdk: &DcloudSdkProfile,
+    workspace_dir: &Path,
+    runtime_envs: &HashMap<String, String>,
+) -> bool {
+    let is_vapor = sdk.sdk_kind == "uniappx_vapor";
+    let pdir = match &project.resource_source {
+        ResourceSource::ExportedDir { .. } => return false,
+        ResourceSource::HBuilderXProject { project_dir, .. }
+        | ResourceSource::CliViteProject { project_dir, .. } => PathBuf::from(project_dir),
+    };
+    if !pdir.exists() || find_exported_uniappx_bundle(&pdir, &project.app_id).is_some() {
+        return false;
+    }
+    let Some(compiler) = uni_compiler::resolve_uniappx_compiler(settings, Some(runtime_envs)) else {
+        return false;
+    };
+    let stage_dir = workspace_dir.join(".uniappx-stage");
+    let fp_file = workspace_dir.join(".frontend-stage-fp");
+    let fp_key = format!(
+        "uniappx|vapor={is_vapor}|compiler={}",
+        compiler.compiler_dir.display()
+    );
+    let current_fp = compute_source_tree_fingerprint(&pdir, &fp_key);
+    let prev_fp = std::fs::read_to_string(&fp_file).unwrap_or_default();
+    let stage_valid = stage_dir.join("manifest.json").exists()
+        || stage_dir.join("app-service.js").exists()
+        || stage_dir.join(".uniappx").exists();
+    !(prev_fp.trim() == current_fp && stage_valid)
+}
+
 /// 同步与渲染 uni-app x 专用 Android Gradle 工程（支持 Vapor 与 VDOM 两种模式）
 pub fn sync_and_render_uniappx_workspace<F>(
     workspace_dir: &Path,
@@ -921,51 +1046,45 @@ where
         }
     }
 
-    // 2. 同步 SDK plugins/*.jar -> <workspace>/plugins/
+    // 2. 差量硬链接同步 SDK plugins/*.jar -> <workspace>/plugins/
     let ws_plugins_dir = workspace_dir.join("plugins");
-    if ws_plugins_dir.exists() {
-        std::fs::remove_dir_all(&ws_plugins_dir)?;
-    }
-    ensure_dir(&ws_plugins_dir)?;
-    let mut plugin_jars = Vec::new();
+    let mut desired_plugins: BTreeMap<String, PathBuf> = BTreeMap::new();
     for entry in std::fs::read_dir(&sdk_plugins_dir)?.flatten() {
         let p = entry.path();
         if p.is_file() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".jar") {
-                std::fs::copy(&p, ws_plugins_dir.join(&name))?;
-                plugin_jars.push(name);
+                desired_plugins.insert(name, p);
             }
         }
     }
-    plugin_jars.sort();
+    let plugin_stats = sync_files_map_incremental(&desired_plugins, &ws_plugins_dir, true)?;
+    let plugin_jars: Vec<String> = desired_plugins.keys().cloned().collect();
     on_log(
         "info",
-        format!("  已同步 uni-app x Gradle 插件（{} 个）", plugin_jars.len()),
+        format!(
+            "  差量同步 uni-app x Gradle 插件（{} 个：更新 {} / 命中缓存 {}）",
+            plugin_jars.len(),
+            plugin_stats.updated,
+            plugin_stats.skipped
+        ),
     );
 
-    // 3. 装配 app/libs（基础库 + 按 manifest.json 自动匹配内置模块 AAR + 自研 AAR）
+    // 3. 收集期望的 app/libs（基础库 + 内置模块 AAR + 自研 AAR + UTS 插件本地 libs），最后一次性差量硬链接同步
     let app_libs = workspace_dir.join("app").join("libs");
-    if app_libs.exists() {
-        std::fs::remove_dir_all(&app_libs)?;
-    }
-    ensure_dir(&app_libs)?;
-
     let sdk_lib_files: Vec<(String, PathBuf)> = std::fs::read_dir(&sdk_libs_dir)?
         .flatten()
         .filter(|e| e.path().is_file())
         .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
         .collect();
 
-    let mut copied_names: BTreeSet<String> = BTreeSet::new();
-    let mut copy_aar_by_prefix = |prefix: &str| -> bool {
+    let mut desired_app_libs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut select_aar_by_prefix = |prefix: &str| -> bool {
         let lower_p = prefix.to_lowercase();
         for (fname, fpath) in &sdk_lib_files {
-            if fname.to_lowercase().starts_with(&lower_p) && !copied_names.contains(fname) {
-                if std::fs::copy(fpath, app_libs.join(fname)).is_ok() {
-                    copied_names.insert(fname.clone());
-                    return true;
-                }
+            if fname.to_lowercase().starts_with(&lower_p) && !desired_app_libs.contains_key(fname) {
+                desired_app_libs.insert(fname.clone(), fpath.clone());
+                return true;
             }
         }
         false
@@ -979,11 +1098,11 @@ where
     };
     for prefix in base_list {
         if *prefix == "app-runtime-release" && uses_v8_icu {
-            if !copy_aar_by_prefix("app-runtime-withicu-release") {
-                copy_aar_by_prefix(prefix);
+            if !select_aar_by_prefix("app-runtime-withicu-release") {
+                select_aar_by_prefix(prefix);
             }
         } else {
-            copy_aar_by_prefix(prefix);
+            select_aar_by_prefix(prefix);
         }
     }
 
@@ -998,7 +1117,7 @@ where
             .find(|s| s.name.eq_ignore_ascii_case(mod_name))
         {
             for aar in spec.aars {
-                copy_aar_by_prefix(aar.trim_end_matches(".aar"));
+                select_aar_by_prefix(aar.trim_end_matches(".aar"));
             }
             for dep in spec.deps {
                 module_deps.insert(dep.to_string());
@@ -1010,9 +1129,9 @@ where
                 hook_classes.insert(hk.to_string());
             }
         } else {
-            // 未在静态表中的内置模块，按官方命名规则 `<module>-release.aar` 自动匹配拷贝
+            // 未在静态表中的内置模块，按官方命名规则 `<module>-release.aar` 自动匹配
             let auto_prefix = format!("{mod_name}-release");
-            copy_aar_by_prefix(&auto_prefix);
+            select_aar_by_prefix(&auto_prefix);
         }
     }
 
@@ -1021,44 +1140,37 @@ where
         let p = Path::new(&plugin.aar_path);
         if p.exists() {
             if let Some(fname) = p.file_name().map(|s| s.to_string_lossy().to_string()) {
-                let _ = std::fs::copy(p, app_libs.join(&fname));
-                copied_names.insert(fname);
+                desired_app_libs.insert(fname, p.to_path_buf());
             }
         }
     }
 
-    on_log(
-        "info",
-        format!(
-            "  已装配 uni-app x app/libs（共 {} 个 AAR，自动聚合 {} 项模块依赖）",
-            copied_names.len(),
-            module_deps.len()
-        ),
-    );
-
-    // 4. VDOM 模式拷贝 Kotlin 源码到 app/src/main/java
+    // 4. VDOM 模式差量同步 Kotlin 源码到 app/src/main/java（保留未改动文件 mtime，护航 Kotlin 增量编译）
     let app_main_dir = workspace_dir.join("app").join("src").join("main");
     let app_java_dir = app_main_dir.join("java");
-    if app_java_dir.exists() {
-        std::fs::remove_dir_all(&app_java_dir)?;
-    }
-    ensure_dir(&app_java_dir)?;
     if !is_vapor {
         if let Some(ref kt_src) = prepared.kt_src_dir {
-            copy_dir_recursive(kt_src, &app_java_dir, &[".git", "node_modules"])?;
+            let kt_stats =
+                sync_dir_incremental(kt_src, &app_java_dir, &[".git", "node_modules"], false)?;
             on_log(
                 "info",
-                format!("  已同步 VDOM Kotlin 源码至 app/src/main/java（来源: {}）", kt_src.display()),
+                format!(
+                    "  已差量同步 VDOM Kotlin 源码（更新 {} / 命中缓存 {} / 清理 {}）",
+                    kt_stats.updated, kt_stats.skipped, kt_stats.removed
+                ),
             );
         } else {
+            ensure_dir(&app_java_dir)?;
             on_log(
                 "warn",
                 "  未检测到 VDOM Kotlin 源码目录，若页面白屏请在 HBuilderX 导出完整本地打包资源或切换蒸汽模式 SDK".to_string(),
             );
         }
+    } else if app_java_dir.exists() {
+        let _ = std::fs::remove_dir_all(&app_java_dir);
     }
 
-    // 5. 装配 UTS 插件子模块（扫描 uni_modules/<plugin>）
+    // 5. 装配 UTS 插件子模块（全部差量同步 + write_if_changed，不破坏子模块 Kotlin 增量编译缓存）
     let mut uts_submodules: Vec<String> = Vec::new();
     let mut extra_uts_repos: BTreeSet<String> = BTreeSet::new();
     if let Some(ref mods_dir) = prepared.uni_modules_dir {
@@ -1072,7 +1184,6 @@ where
                 p_root.clone()
             };
 
-            // 检查是否真的包含 Kotlin/Java 源码或本地 libs
             let has_kt = WalkDir::new(&android_dir)
                 .max_depth(6)
                 .into_iter()
@@ -1089,45 +1200,57 @@ where
             let mod_dir_name = sanitize_gradle_module_name(plugin_name);
             let mod_dir = workspace_dir.join(&mod_dir_name);
             let mod_main = mod_dir.join("src").join("main");
-            if mod_main.exists() {
-                let _ = std::fs::remove_dir_all(&mod_main);
-            }
             ensure_dir(&mod_main.join("java"))?;
 
-            // 拷贝源码
             let src_from = if android_dir.join("src").exists() {
                 android_dir.join("src")
             } else {
                 android_dir.clone()
             };
-            copy_dir_recursive(
+            sync_dir_incremental(
                 &src_from,
                 &mod_main.join("java"),
                 &["libs", "res", "assets", "config.json", "AndroidManifest.xml"],
+                false,
             )?;
 
-            // 拷贝插件自带 libs / assets / res / AndroidManifest.xml
             if android_dir.join("libs").exists() {
                 let mod_libs = mod_dir.join("libs");
-                ensure_dir(&mod_libs)?;
-                copy_dir_recursive(&android_dir.join("libs"), &mod_libs, &[])?;
-                // 同时拷一份到 app/libs，确保运行期打包进 APK
-                let _ = copy_dir_recursive(&android_dir.join("libs"), &app_libs, &[]);
+                sync_dir_incremental(&android_dir.join("libs"), &mod_libs, &[], true)?;
+                if let Ok(entries) = std::fs::read_dir(android_dir.join("libs")) {
+                    for e in entries.flatten() {
+                        if e.path().is_file() {
+                            desired_app_libs.insert(
+                                e.file_name().to_string_lossy().to_string(),
+                                e.path(),
+                            );
+                        }
+                    }
+                }
             }
             if android_dir.join("assets").exists() {
-                copy_dir_recursive(&android_dir.join("assets"), &mod_main.join("assets"), &[])?;
+                sync_dir_incremental(
+                    &android_dir.join("assets"),
+                    &mod_main.join("assets"),
+                    &[],
+                    false,
+                )?;
             }
             if android_dir.join("res").exists() {
-                copy_dir_recursive(&android_dir.join("res"), &mod_main.join("res"), &[])?;
+                sync_dir_incremental(
+                    &android_dir.join("res"),
+                    &mod_main.join("res"),
+                    &[],
+                    false,
+                )?;
             }
             if android_dir.join("AndroidManifest.xml").exists() {
-                let _ = std::fs::copy(
-                    android_dir.join("AndroidManifest.xml"),
-                    mod_main.join("AndroidManifest.xml"),
-                );
+                if let Ok(bytes) = std::fs::read(android_dir.join("AndroidManifest.xml")) {
+                    let _ = write_if_changed(&mod_main.join("AndroidManifest.xml"), bytes);
+                }
             } else {
-                std::fs::write(
-                    mod_main.join("AndroidManifest.xml"),
+                write_if_changed(
+                    &mod_main.join("AndroidManifest.xml"),
                     "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
                 )?;
             }
@@ -1230,14 +1353,30 @@ dependencies {{
                     project.min_sdk
                 },
             );
-            std::fs::write(mod_dir.join("build.gradle"), mod_gradle)?;
+            write_if_changed(&mod_dir.join("build.gradle"), mod_gradle)?;
             uts_submodules.push(mod_dir_name);
         }
     }
 
-    // 6. 渲染 gradle.properties / settings.gradle / 根目录 build.gradle / app/build.gradle
-    let gradle_props = "org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nandroid.enableJetifier=true\nandroid.nonTransitiveRClass=false\n";
-    std::fs::write(workspace_dir.join("gradle.properties"), gradle_props)?;
+    // 统一一次性差量硬链接同步 app/libs（含基础 AAR + 内置模块 AAR + 自研 AAR + UTS 插件 libs）
+    let libs_stats = sync_files_map_incremental(&desired_app_libs, &app_libs, true)?;
+    on_log(
+        "info",
+        format!(
+            "  差量装配 uni-app x app/libs（共 {} 个库，聚合 {} 项依赖：更新 {} / 命中缓存 {} / 清理 {}）",
+            desired_app_libs.len(),
+            module_deps.len(),
+            libs_stats.updated,
+            libs_stats.skipped,
+            libs_stats.removed
+        ),
+    );
+
+    // 6. 差量渲染 gradle.properties / settings.gradle / 根目录 build.gradle / app/build.gradle
+    // Vapor 蒸汽模式（AGP 9）无旧 Support 依赖关闭 Jetifier；
+    // VDOM 模式依赖 glide:4.9.0（会传递引入 com.android.support:support-compat:27.1.1），需开启 Jetifier 并配合 ignorelist 加速
+    let gradle_props = render_optimized_gradle_properties(!is_vapor, true);
+    write_if_changed(&workspace_dir.join("gradle.properties"), gradle_props)?;
 
     let aliyun_block = if settings.network.use_aliyun_maven {
         r#"        maven { url = uri("https://maven.aliyun.com/repository/google") }
@@ -1280,7 +1419,7 @@ include ':app'
 {include_uts}"#,
         app_name = project.app_name.replace('"', ""),
     );
-    std::fs::write(workspace_dir.join("settings.gradle"), settings_gradle)?;
+    write_if_changed(&workspace_dir.join("settings.gradle"), settings_gradle)?;
 
     let plugin_classpaths: String = plugin_jars
         .iter()
@@ -1306,7 +1445,7 @@ include ':app'
 {ksp_plugins_block}"#,
         agp = sdk.agp_version,
     );
-    std::fs::write(workspace_dir.join("build.gradle"), root_build_gradle)?;
+    write_if_changed(&workspace_dir.join("build.gradle"), root_build_gradle)?;
 
     // app/build.gradle
     let abis = if project.abi_filters.is_empty() {
@@ -1575,40 +1714,22 @@ dependencies {{
 
     let app_dir = workspace_dir.join("app");
     ensure_dir(&app_dir)?;
-    std::fs::write(app_dir.join("build.gradle"), app_build_gradle)?;
+    write_if_changed(&app_dir.join("build.gradle"), app_build_gradle)?;
 
     let proguard = app_dir.join("proguard-rules.pro");
     if !proguard.exists() {
-        std::fs::write(
-            proguard,
+        write_if_changed(
+            &proguard,
             "-dontwarn io.dcloud.**\n-keep class io.dcloud.** { *; }\n-keep class uts.sdk.** { *; }\n",
         )?;
     }
 
     // 7. 渲染 gradle-wrapper.properties
-    let wrapper_props = workspace_dir
-        .join("gradle")
-        .join("wrapper")
-        .join("gradle-wrapper.properties");
-    if wrapper_props.exists() {
-        let dist_url = if settings.network.use_gradle_mirror {
-            format!(
-                "https\\://mirrors.cloud.tencent.com/gradle/gradle-{}-bin.zip",
-                sdk.gradle_version
-            )
-        } else {
-            format!(
-                "https\\://services.gradle.org/distributions/gradle-{}-bin.zip",
-                sdk.gradle_version
-            )
-        };
-        std::fs::write(
-            wrapper_props,
-            format!(
-                "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl={dist_url}\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"
-            ),
-        )?;
-    }
+    sync_gradle_wrapper_properties(
+        workspace_dir,
+        &sdk.gradle_version,
+        settings.network.use_gradle_mirror,
+    )?;
 
     // 8. 渲染 strings.xml & AndroidManifest.xml（uni-app x 官方规范）
     let values_dir = app_main_dir.join("res").join("values");
@@ -1617,7 +1738,7 @@ dependencies {{
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <string name=\"app_name\">{}</string>\n</resources>\n",
         xml_escape(project.app_name.trim())
     );
-    std::fs::write(values_dir.join("strings.xml"), strings_xml)?;
+    write_if_changed(&values_dir.join("strings.xml"), strings_xml)?;
 
     let mut perms: BTreeSet<String> = BTreeSet::new();
     perms.insert("android.permission.INTERNET".to_string());
@@ -1717,7 +1838,7 @@ dependencies {{
 "#,
         uni_appid = xml_escape(project.app_id.trim()),
     );
-    std::fs::write(app_main_dir.join("AndroidManifest.xml"), manifest_xml)?;
+    write_if_changed(&app_main_dir.join("AndroidManifest.xml"), manifest_xml)?;
 
     on_log(
         "info",

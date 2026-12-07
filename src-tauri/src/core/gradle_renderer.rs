@@ -2,6 +2,9 @@ use crate::error::AppResult;
 use crate::models::project::ProjectConfig;
 use crate::models::recipe::ModuleRecipe;
 use crate::models::settings::{DcloudSdkProfile, GlobalSettings};
+use crate::utils::paths::{
+    render_optimized_gradle_properties, sync_gradle_wrapper_properties, write_if_changed,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -31,20 +34,16 @@ pub fn render_gradle_files(
     uts_enabled: bool,
     use_custom_signing: bool,
 ) -> AppResult<()> {
-    // 1. gradle.properties
-    let gradle_props = r#"org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8
-android.useAndroidX=true
-android.enableJetifier=true
-android.nonTransitiveRClass=false
-"#;
-    std::fs::write(workspace_dir.join("gradle.properties"), gradle_props)?;
+    // 1. gradle.properties（动态内存 + ParallelGC + 传统 uni-app 保留 Jetifier，内容未变不写盘）
+    let gradle_props = render_optimized_gradle_properties(true, false);
+    write_if_changed(&workspace_dir.join("gradle.properties"), gradle_props)?;
 
     // 2. settings.gradle
     let settings_gradle = format!(
         "rootProject.name = \"{}\"\ninclude ':app'\n",
         project.app_name.replace('"', "")
     );
-    std::fs::write(workspace_dir.join("settings.gradle"), settings_gradle)?;
+    write_if_changed(&workspace_dir.join("settings.gradle"), settings_gradle)?;
 
     // 3. 根目录 build.gradle
     let mut extra_repos = BTreeSet::new();
@@ -93,7 +92,7 @@ allprojects {{
 "#,
         agp = sdk.agp_version
     );
-    std::fs::write(workspace_dir.join("build.gradle"), root_build_gradle)?;
+    write_if_changed(&workspace_dir.join("build.gradle"), root_build_gradle)?;
 
     // 4. app/build.gradle
     let abis = if project.abi_filters.is_empty() {
@@ -279,35 +278,22 @@ dependencies {{
 
     let app_dir = workspace_dir.join("app");
     crate::utils::paths::ensure_dir(&app_dir)?;
-    std::fs::write(app_dir.join("build.gradle"), app_build_gradle)?;
+    write_if_changed(&app_dir.join("build.gradle"), app_build_gradle)?;
 
     let proguard = app_dir.join("proguard-rules.pro");
     if !proguard.exists() {
-        std::fs::write(proguard, "-dontwarn io.dcloud.**\n-keep class io.dcloud.** { *; }\n")?;
+        write_if_changed(
+            &proguard,
+            "-dontwarn io.dcloud.**\n-keep class io.dcloud.** { *; }\n",
+        )?;
     }
 
-    // 5. 若启用 Gradle 国内镜像，替换 gradle-wrapper.properties 的 distributionUrl
-    let wrapper_props = workspace_dir
-        .join("gradle")
-        .join("wrapper")
-        .join("gradle-wrapper.properties");
-    if wrapper_props.exists() {
-        let dist_url = if settings.network.use_gradle_mirror {
-            format!(
-                "https\\://mirrors.cloud.tencent.com/gradle/gradle-{}-bin.zip",
-                sdk.gradle_version
-            )
-        } else {
-            format!(
-                "https\\://services.gradle.org/distributions/gradle-{}-bin.zip",
-                sdk.gradle_version
-            )
-        };
-        let content = format!(
-            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl={dist_url}\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"
-        );
-        std::fs::write(wrapper_props, content)?;
-    }
+    // 5. 若启用 Gradle 国内镜像，差量同步 gradle-wrapper.properties 的 distributionUrl
+    sync_gradle_wrapper_properties(
+        workspace_dir,
+        &sdk.gradle_version,
+        settings.network.use_gradle_mirror,
+    )?;
 
     Ok(())
 }

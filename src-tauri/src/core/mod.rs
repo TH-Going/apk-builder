@@ -1,6 +1,7 @@
 pub mod android_sdk;
 pub mod archiver;
 pub mod dcloud_sdk;
+pub mod defender;
 pub mod gradle_renderer;
 pub mod gradle_runner;
 pub mod icon_processor;

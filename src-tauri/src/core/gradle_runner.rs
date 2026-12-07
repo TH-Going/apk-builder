@@ -1,12 +1,11 @@
 use crate::error::{AppError, AppResult};
 use crate::models::build::BuildDiagnosis;
 use crate::models::signing::SigningSecret;
-use crate::utils::process::{kill_process_tree, new_hidden_command};
+use crate::utils::process::{new_hidden_command, run_streaming_command};
 use crate::utils::redact::redact_line;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 /// 根据 Gradle 错误日志匹配中文智能诊断建议
@@ -55,6 +54,14 @@ pub fn diagnose_gradle_error(recent_lines: &[String]) -> BuildDiagnosis {
         };
     }
 
+    if lower.contains("duplicate class") || lower.contains("checkreleaseduplicateclasses") {
+        return BuildDiagnosis {
+            title: "Android 依赖存在重复类冲突（Duplicate Class）".to_string(),
+            reason: "不同 AAR / Maven 依赖（或旧版 android.support 与 AndroidX 库）引入了同名类。".to_string(),
+            suggestion: "请查看下方终端日志中提示冲突的模块名，检查自研 AAR 或 UTS 插件依赖是否与内置库重复。".to_string(),
+        };
+    }
+
     if lower.contains("keystore was tampered with")
         || lower.contains("password was incorrect")
         || lower.contains("failed to read key")
@@ -73,8 +80,38 @@ pub fn diagnose_gradle_error(recent_lines: &[String]) -> BuildDiagnosis {
     }
 }
 
-/// 异步执行 gradlew.bat 并流式推送日志，支持取消时清理 Windows 进程树
-pub async fn run_gradle_build<F>(
+/// 解析 Gradle `> Task :...` 里程碑，将 Stage 4 的进度从 70% 平滑推进至 94%
+fn match_gradle_task_progress(line: &str) -> Option<(u8, &'static str)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("> Task ") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("prebuild") || lower.contains("check") && lower.contains("aar") {
+        Some((72, "Gradle 校验依赖与构建图"))
+    } else if lower.contains("process") && lower.contains("manifest") {
+        Some((75, "Gradle 合并 AndroidManifest"))
+    } else if lower.contains("mergeresources") || lower.contains("process") && lower.contains("resources") {
+        Some((78, "Gradle 编译与合并资源"))
+    } else if lower.contains("compile") && (lower.contains("kotlin") || lower.contains("java")) {
+        Some((82, "Gradle 编译 Kotlin / Java 源码"))
+    } else if lower.contains("merge") && lower.contains("assets") {
+        Some((85, "Gradle 合并前端 Assets 资源"))
+    } else if lower.contains("dex") || lower.contains("minify") || lower.contains("r8") {
+        Some((88, "Gradle 生成与合并 DEX 字节码"))
+    } else if lower.contains("merge") && lower.contains("jnilibs") {
+        Some((90, "Gradle 打包原生 SO 动态库"))
+    } else if lower.contains("package") {
+        Some((92, "Gradle 封装并签名 APK"))
+    } else if lower.contains("assemble") {
+        Some((94, "Gradle 编译签名收尾"))
+    } else {
+        None
+    }
+}
+
+/// 异步执行 gradlew.bat 并流式推送日志与实时任务进度，支持取消时清理 Windows 进程树
+pub async fn run_gradle_build<F, P>(
     workspace_dir: &Path,
     task_name: &str,
     runtime_envs: &HashMap<String, String>,
@@ -83,9 +120,11 @@ pub async fn run_gradle_build<F>(
     cancel_token: CancellationToken,
     child_pid_slot: Arc<Mutex<Option<u32>>>,
     mut on_log: F,
+    mut on_progress: P,
 ) -> AppResult<()>
 where
     F: FnMut(&str, String) + Send,
+    P: FnMut(u8, &str) + Send,
 {
     let gradlew = workspace_dir.join("gradlew.bat");
     if !gradlew.exists() {
@@ -125,91 +164,44 @@ where
     );
 
     let mut cmd = new_hidden_command("cmd.exe");
-    cmd.args(&args)
-        .current_dir(workspace_dir)
-        .envs(&envs)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.args(&args).current_dir(workspace_dir).envs(&envs);
 
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-    *child_pid_slot.lock().unwrap() = pid;
+    let mut recent_errors: VecDeque<String> = VecDeque::with_capacity(205);
+    let mut max_progress: u8 = 70;
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let mut out_reader = stdout.map(BufReader::new);
-    let mut err_reader = stderr.map(BufReader::new);
-    let mut out_buf = Vec::new();
-    let mut err_buf = Vec::new();
-    let mut recent_errors: Vec<String> = Vec::new();
-
-    let decode_line = |buf: &mut Vec<u8>| -> String {
-        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-            buf.pop();
-        }
-        let s = String::from_utf8_lossy(buf).into_owned();
-        buf.clear();
-        s
-    };
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => {
-                if let Some(p) = pid {
-                    kill_process_tree(p).await;
+    let status = run_streaming_command(
+        cmd,
+        None,
+        Some(&cancel_token),
+        Some(&child_pid_slot),
+        |is_err, line| {
+            let clean = if redact_enabled {
+                redact_line(&line, &secrets_to_mask)
+            } else {
+                line
+            };
+            if is_err {
+                if recent_errors.len() >= 200 {
+                    recent_errors.pop_front();
                 }
-                *child_pid_slot.lock().unwrap() = None;
-                return Err(AppError::coded("BUILD_CANCELLED", "构建已被用户中止", None, None));
+                recent_errors.push_back(clean.clone());
+                on_log("error", clean);
+            } else {
+                if let Some((pct, label)) = match_gradle_task_progress(&clean) {
+                    if pct > max_progress {
+                        max_progress = pct;
+                        on_progress(pct, label);
+                    }
+                }
+                on_log("info", clean);
             }
-            res = async {
-                match out_reader.as_mut() {
-                    Some(r) => r.read_until(b'\n', &mut out_buf).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match res {
-                    Ok(n) if n > 0 => {
-                        let line = decode_line(&mut out_buf);
-                        let clean = if redact_enabled { redact_line(&line, &secrets_to_mask) } else { line };
-                        on_log("info", clean);
-                    }
-                    _ => {
-                        out_reader = None;
-                        if err_reader.is_none() { break; }
-                    }
-                }
-            }
-            res = async {
-                match err_reader.as_mut() {
-                    Some(r) => r.read_until(b'\n', &mut err_buf).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match res {
-                    Ok(n) if n > 0 => {
-                        let line = decode_line(&mut err_buf);
-                        let clean = if redact_enabled { redact_line(&line, &secrets_to_mask) } else { line };
-                        if recent_errors.len() > 200 {
-                            recent_errors.remove(0);
-                        }
-                        recent_errors.push(clean.clone());
-                        on_log("error", clean);
-                    }
-                    _ => {
-                        err_reader = None;
-                        if out_reader.is_none() { break; }
-                    }
-                }
-            }
-        }
-    }
-
-    let status = child.wait().await?;
-    *child_pid_slot.lock().unwrap() = None;
+        },
+    )
+    .await?;
 
     if !status.success() {
-        let diag = diagnose_gradle_error(&recent_errors);
+        let recent_vec: Vec<String> = recent_errors.into_iter().collect();
+        let diag = diagnose_gradle_error(&recent_vec);
         return Err(AppError::coded(
             "GRADLE_BUILD_FAILED",
             format!("Gradle 编译失败（退出码 {:?}）: {}", status.code(), diag.title),
@@ -219,4 +211,38 @@ where
     }
 
     Ok(())
+}
+
+/// 异步预热匹配工作区 JVM 配置的 Gradle Daemon（在 Stage 1 前端编译期间并发跑 `gradlew help` 掩盖冷启耗时）
+pub async fn warmup_gradle_daemon(
+    workspace_dir: &Path,
+    runtime_envs: &HashMap<String, String>,
+    cancel_token: CancellationToken,
+) -> bool {
+    let gradlew = workspace_dir.join("gradlew.bat");
+    let wrapper_jar = workspace_dir
+        .join("gradle")
+        .join("wrapper")
+        .join("gradle-wrapper.jar");
+    if !gradlew.exists() || !wrapper_jar.exists() {
+        return false;
+    }
+
+    let mut cmd = new_hidden_command("cmd.exe");
+    cmd.args([
+        "/C",
+        "gradlew.bat",
+        "help",
+        "--console=plain",
+        "-Dfile.encoding=UTF-8",
+    ])
+    .current_dir(workspace_dir)
+    .envs(runtime_envs);
+
+    let local_pid = Arc::new(Mutex::new(None));
+    match run_streaming_command(cmd, None, Some(&cancel_token), Some(&local_pid), |_, _| {}).await
+    {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
 }

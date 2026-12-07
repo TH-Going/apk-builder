@@ -1,7 +1,9 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Button,
+  Checkbox,
   Col,
+  Modal,
   Row,
   Space,
   Table,
@@ -14,6 +16,7 @@ import {
   ApiOutlined,
   AppstoreOutlined,
   CopyOutlined,
+  DeleteOutlined,
   FolderOpenOutlined,
   SafetyCertificateOutlined,
   SyncOutlined,
@@ -42,7 +45,7 @@ export function getProjectSourceSummary(proj: ProjectConfig): string {
   if (proj.resourceSource.type === "ExportedDir") {
     return "已导出 www 资源";
   }
-  return "自动无头编译最新代码";
+  return "";
 }
 
 interface OverviewTabProps {
@@ -52,25 +55,103 @@ interface OverviewTabProps {
   syncingManifest: boolean;
   onSyncManifest: () => void;
   onJumpToConfigSection: (sectionId: string) => void;
+  onHistoryChanged: () => Promise<void> | void;
 }
 
-export const OverviewTab: React.FC<OverviewTabProps> = ({
+export const OverviewTab: React.FC<OverviewTabProps> = React.memo(({
   project,
   recipes,
   history,
   syncingManifest,
   onSyncManifest,
   onJumpToConfigSection,
+  onHistoryChanged,
 }) => {
   const [showAllHistory, setShowAllHistory] = useState(false);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
+  const [deleteTargetItems, setDeleteTargetItems] = useState<BuildHistoryItem[] | null>(null);
+  const [deleteApkFiles, setDeleteApkFiles] = useState(true);
+  const [deleting, setDeleting] = useState(false);
 
   const enabledRecipeList = recipes.filter(
     (r) => project.enabledRecipes && project.enabledRecipes[r.id]?.enabled
   );
 
-  const projectHistory = showAllHistory
-    ? history
-    : history.filter((h) => h.projectId === project.id);
+  const projectHistory = useMemo(
+    () =>
+      showAllHistory
+        ? history
+        : history.filter((h) => h.projectId === project.id),
+    [history, project.id, showAllHistory]
+  );
+
+  // 切换项目或「查看全部/当前」后过滤失效选择，避免误删不可见条目
+  useEffect(() => {
+    const visibleIds = new Set(projectHistory.map((h) => h.id));
+    setSelectedRowKeys((prev) => {
+      const next = prev.filter((id) => visibleIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [projectHistory]);
+
+  const selectedItems = useMemo(() => {
+    if (selectedRowKeys.length === 0) return [];
+    const selectedSet = new Set(selectedRowKeys);
+    return projectHistory.filter((h) => selectedSet.has(h.id));
+  }, [projectHistory, selectedRowKeys]);
+
+  const targetApkFileNames = useMemo(() => {
+    if (!deleteTargetItems) return [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const item of deleteTargetItems) {
+      const raw = item.apkPath?.trim();
+      if (!raw) continue;
+      const key = raw.replaceAll("\\", "/").toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      names.push(raw.split(/[\\/]/).pop() || raw);
+    }
+    return names;
+  }, [deleteTargetItems]);
+
+  const openDeleteModal = (items: BuildHistoryItem[]) => {
+    if (items.length === 0) return;
+    setDeleteApkFiles(items.some((i) => Boolean(i.apkPath?.trim())));
+    setDeleteTargetItems(items);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTargetItems || deleteTargetItems.length === 0 || deleting) return;
+    setDeleting(true);
+    try {
+      const ids = deleteTargetItems.map((i) => i.id);
+      const res = await api.deleteHistory(ids, deleteApkFiles);
+      const deletedSet = new Set(ids);
+      setSelectedRowKeys((prev) => prev.filter((id) => !deletedSet.has(id)));
+      setDeleteTargetItems(null);
+      await onHistoryChanged();
+
+      const parts = [`已删除 ${res.deletedRecords} 条记录`];
+      if (deleteApkFiles) {
+        if (res.deletedFiles > 0) {
+          parts.push(`已删除 ${res.deletedFiles} 个安装包`);
+        }
+        if (res.missingFiles > 0) {
+          parts.push(`${res.missingFiles} 个文件已不存在`);
+        }
+      }
+      if (res.failedFiles.length > 0) {
+        message.warning(`${parts.join("，")}；部分文件未删除：${res.failedFiles.join("、")}`);
+      } else {
+        message.success(parts.join("，"));
+      }
+    } catch (err) {
+      message.error(formatError(err));
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const copyText = (text: string, label: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -130,9 +211,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 alignItems: "center",
               }}
             >
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {getProjectSourceSummary(project)}
-              </Text>
+              {getProjectSourceSummary(project) ? (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {getProjectSourceSummary(project)}
+                </Text>
+              ) : (
+                <span />
+              )}
               <Button
                 size="small"
                 type="text"
@@ -319,7 +404,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 color: "#475569",
                 display: "flex",
                 flexDirection: "column",
-                gap: 4,
+                gap: 8,
               }}
             >
               <div>
@@ -330,15 +415,28 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   <Text type="danger">未填</Text>
                 )}
               </div>
-              <div style={{ fontSize: 12, color: "#64748b" }}>
-                图标 {project.icons.iconPath ? "已配" : "未配"} · 启动图{" "}
-                {project.icons.splashPath
-                  ? project.icons.splashIsNinePatch
-                    ? ".9.png"
-                    : "已配"
-                  : "未配"}{" "}
-                · API {project.minSdk}~{project.compileSdk}
-              </div>
+              <Space wrap size={[6, 6]}>
+                <Tag
+                  color={project.icons.iconPath ? "success" : "default"}
+                  style={{ margin: 0 }}
+                >
+                  图标 {project.icons.iconPath ? "已配" : "未配"}
+                </Tag>
+                <Tag
+                  color={project.icons.splashPath ? "success" : "default"}
+                  style={{ margin: 0 }}
+                >
+                  启动图{" "}
+                  {project.icons.splashPath
+                    ? project.icons.splashIsNinePatch
+                      ? ".9.png"
+                      : "已配"
+                    : "未配"}
+                </Tag>
+                <Tag color="blue" style={{ margin: 0 }}>
+                  API {project.minSdk}~{project.compileSdk}
+                </Tag>
+              </Space>
             </div>
           </div>
         </Col>
@@ -357,19 +455,51 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           <Text strong style={{ fontSize: 14 }}>
             {showAllHistory ? "全部项目出包记录" : "最近出包记录"}
           </Text>
-          <Button
-            size="small"
-            type="link"
-            onClick={() => setShowAllHistory((v) => !v)}
-          >
-            {showAllHistory ? "仅看当前项目" : "查看全部项目"}
-          </Button>
+          <Space size={8}>
+            {selectedItems.length > 0 && (
+              <>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  已选 {selectedItems.length} 项
+                </Text>
+                <Button
+                  size="small"
+                  type="text"
+                  onClick={() => setSelectedRowKeys([])}
+                >
+                  取消选择
+                </Button>
+                <Button
+                  size="small"
+                  danger
+                  icon={<DeleteOutlined />}
+                  onClick={() => openDeleteModal(selectedItems)}
+                >
+                  批量删除 ({selectedItems.length})
+                </Button>
+              </>
+            )}
+            <Button
+              size="small"
+              type="link"
+              onClick={() => setShowAllHistory((v) => !v)}
+            >
+              {showAllHistory ? "仅看当前项目" : "查看全部项目"}
+            </Button>
+          </Space>
         </div>
         <Table
           size="small"
           pagination={false}
           rowKey="id"
           dataSource={projectHistory}
+          rowSelection={
+            projectHistory.length > 0
+              ? {
+                  selectedRowKeys,
+                  onChange: (keys) => setSelectedRowKeys(keys.map(String)),
+                }
+              : undefined
+          }
           locale={{
             emptyText: "该项目暂无出包记录，点击右上角「开始打包」生成首个 APK",
           }}
@@ -419,29 +549,112 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               dataIndex: "time",
               width: 150,
               render: (v: string) => (
-                <Text type="secondary" style={{ fontSize: 12.5 }}>
+                <Text
+                  type="secondary"
+                  style={{ fontSize: 12.5, whiteSpace: "nowrap" }}
+                >
                   {v}
                 </Text>
               ),
             },
             {
               title: "",
-              width: 100,
+              width: 168,
               align: "right",
               render: (_: unknown, r: BuildHistoryItem) => (
-                <Button
-                  type="link"
-                  size="small"
-                  icon={<FolderOpenOutlined />}
-                  onClick={() => handleOpenPath(r.apkPath)}
-                >
-                  打开目录
-                </Button>
+                <Space size={2}>
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<FolderOpenOutlined />}
+                    onClick={() => handleOpenPath(r.apkPath)}
+                  >
+                    打开目录
+                  </Button>
+                  <Button
+                    type="link"
+                    danger
+                    size="small"
+                    icon={<DeleteOutlined />}
+                    onClick={() => openDeleteModal([r])}
+                  >
+                    删除
+                  </Button>
+                </Space>
               ),
             },
           ]}
         />
       </div>
+
+      <Modal
+        title={
+          deleteTargetItems && deleteTargetItems.length > 1
+            ? `批量删除 ${deleteTargetItems.length} 条出包记录`
+            : "删除出包记录"
+        }
+        open={Boolean(deleteTargetItems)}
+        onCancel={() => {
+          if (!deleting) setDeleteTargetItems(null);
+        }}
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: deleting }}
+        cancelButtonProps={{ disabled: deleting }}
+        onOk={handleConfirmDelete}
+        destroyOnClose
+      >
+        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <Text>
+            确定要移除选中的 {deleteTargetItems?.length ?? 0} 条出包记录吗？
+          </Text>
+          {targetApkFileNames.length > 0 ? (
+            <>
+              <Checkbox
+                checked={deleteApkFiles}
+                onChange={(e) => setDeleteApkFiles(e.target.checked)}
+              >
+                同时删除本地已有的 APK 安装包文件（删除后不可恢复）
+              </Checkbox>
+              {deleteApkFiles && (
+                <div
+                  style={{
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 6,
+                    padding: "8px 12px",
+                    fontSize: 12,
+                    color: "#475569",
+                  }}
+                >
+                  {targetApkFileNames.slice(0, 5).map((name) => (
+                    <div
+                      key={name}
+                      className="mono"
+                      style={{
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      • {name}
+                    </div>
+                  ))}
+                  {targetApkFileNames.length > 5 && (
+                    <div style={{ color: "#64748b", marginTop: 4 }}>
+                      … 等共 {targetApkFileNames.length} 个安装包文件
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <Text type="secondary" style={{ fontSize: 12.5 }}>
+              选中记录未关联本地 APK 文件路径，仅移除历史记录。
+            </Text>
+          )}
+        </Space>
+      </Modal>
     </div>
   );
-};
+});

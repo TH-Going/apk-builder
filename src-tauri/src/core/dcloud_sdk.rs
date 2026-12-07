@@ -3,6 +3,7 @@ use crate::models::env::DcloudSdkInspection;
 use crate::models::settings::DcloudSdkProfile;
 use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 /// 传统 uni-app 官网文档要求的核心基础库前缀
@@ -169,7 +170,8 @@ pub fn inspect_dcloud_sdk(sdk_root: &Path) -> AppResult<DcloudSdkInspection> {
     let has_assets_data = assets_data.exists();
     let has_integrate_template = sdk_root.join("HBuilder-Integrate-AS").exists();
 
-    let re_ver = Regex::new(r"(\d+\.\d+)").unwrap();
+    static RE_VER: OnceLock<Regex> = OnceLock::new();
+    let re_ver = RE_VER.get_or_init(|| Regex::new(r"(\d+\.\d+)").unwrap());
     let ver_str = re_ver
         .captures(&folder_name)
         .and_then(|c| c.get(1))
@@ -261,26 +263,27 @@ pub fn parse_hbx_compiler_version(raw: &str) -> Option<String> {
         return None;
     }
 
+    static RE_CLI: OnceLock<Regex> = OnceLock::new();
+    static RE_STD: OnceLock<Regex> = OnceLock::new();
+
     // 1. DCloud CLI npm 编码格式：如 "3.0.0-4050720250325001" / "^3.0.0-alpha-4080120251120001"
     //    规则：5 位数字 M + mm + pp + 8位以上日期序列 -> 如 40507 => 4.57, 40801 => 4.81, 40008 => 4.08
-    if let Ok(re_cli) = Regex::new(r"(?:^|[-~^])(\d)(\d{2})(\d{2})\d{8,}") {
-        if let Some(cap) = re_cli.captures(s) {
-            let major: u32 = cap[1].parse().ok()?;
-            let d2: u32 = cap[2].parse().ok()?;
-            let d3: u32 = cap[3].parse().ok()?;
-            if d2 < 10 && d3 < 10 {
-                let minor = d2 * 10 + d3;
-                return Some(format!("{major}.{minor:02}"));
-            }
-            return Some(format!("{major}.{d2}.{d3}"));
+    let re_cli = RE_CLI.get_or_init(|| Regex::new(r"(?:^|[-~^])(\d)(\d{2})(\d{2})\d{8,}").unwrap());
+    if let Some(cap) = re_cli.captures(s) {
+        let major: u32 = cap[1].parse().ok()?;
+        let d2: u32 = cap[2].parse().ok()?;
+        let d3: u32 = cap[3].parse().ok()?;
+        if d2 < 10 && d3 < 10 {
+            let minor = d2 * 10 + d3;
+            return Some(format!("{major}.{minor:02}"));
         }
+        return Some(format!("{major}.{d2}.{d3}"));
     }
 
     // 2. 标准 HBuilderX / SDK 版本格式：如 "Android-SDK@4.81.20251120" / "HBuilderX 5.23" / "2.34"
-    if let Ok(re_std) = Regex::new(r"(?:^|[^0-9])(\d+\.\d{1,2})(?:[^0-9]|$)") {
-        if let Some(cap) = re_std.captures(s) {
-            return Some(cap[1].to_string());
-        }
+    let re_std = RE_STD.get_or_init(|| Regex::new(r"(?:^|[^0-9])(\d+\.\d{1,2})(?:[^0-9]|$)").unwrap());
+    if let Some(cap) = re_std.captures(s) {
+        return Some(cap[1].to_string());
     }
 
     None

@@ -1,19 +1,27 @@
 use crate::models::build::{BuildLogEntry, BuildStatusSnapshot};
 use crate::models::settings::GlobalSettings;
 use crate::utils::paths::{read_json_file, settings_file_path, write_json_file};
+use crate::utils::process::kill_process_tree_sync;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+/// 单次构建任务在内存中保留的最大日志行数（超出后头部淘汰，全量日志同步落盘至 last-build.log）
+pub const MAX_IN_MEMORY_LOG_LINES: usize = 10_000;
+/// 内存中保留的已完成构建历史任务数上限（运行中任务永不淘汰）
+const MAX_FINISHED_BUILDS_IN_MEMORY: usize = 6;
+
 pub struct ActiveBuildTask {
     pub snapshot: BuildStatusSnapshot,
-    pub logs: Vec<BuildLogEntry>,
+    pub logs: VecDeque<BuildLogEntry>,
     pub cancel_token: CancellationToken,
     pub child_pid: Arc<Mutex<Option<u32>>>,
+    pub created_at_ms: u64,
 }
 
 pub struct McpServerHandle {
@@ -36,6 +44,13 @@ pub struct AppState {
 pub struct StateSyncPayload {
     pub scope: String,
     pub entity_id: Option<String>,
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl AppState {
@@ -63,8 +78,15 @@ impl AppState {
         self.settings.lock().unwrap().clone()
     }
 
-    pub fn save_settings(&self, new_settings: GlobalSettings) -> crate::error::AppResult<GlobalSettings> {
+    pub fn save_settings(
+        &self,
+        new_settings: GlobalSettings,
+    ) -> crate::error::AppResult<GlobalSettings> {
+        let old_hx = self.settings.lock().unwrap().hbuilderx_cli_path.clone();
         write_json_file(&settings_file_path(), &new_settings)?;
+        if old_hx != new_settings.hbuilderx_cli_path {
+            crate::core::uni_compiler::invalidate_hbuilderx_cache();
+        }
         *self.settings.lock().unwrap() = new_settings.clone();
         self.emit_state_synced("settings", None);
         Ok(new_settings)
@@ -86,6 +108,53 @@ impl AppState {
             (true, h.port)
         } else {
             (false, self.get_settings().mcp.port)
+        }
+    }
+
+    /// 清理超出上限的已完成构建任务，防止长期运行导致日志常驻内存泄漏
+    pub fn prune_finished_builds(&self) {
+        let mut guard = self.builds.lock().unwrap();
+        let mut finished: Vec<(String, u64)> = guard
+            .iter()
+            .filter(|(_, t)| t.snapshot.status != "running")
+            .map(|(id, t)| (id.clone(), t.created_at_ms))
+            .collect();
+        if finished.len() <= MAX_FINISHED_BUILDS_IN_MEMORY {
+            return;
+        }
+        // 按时间倒序保留最新 N 个，淘汰更早的已完成任务
+        finished.sort_by(|a, b| b.1.cmp(&a.1));
+        for (old_id, _) in finished.into_iter().skip(MAX_FINISHED_BUILDS_IN_MEMORY) {
+            guard.remove(&old_id);
+        }
+    }
+
+    /// 是否存在正在进行的构建任务
+    pub fn has_running_build(&self) -> bool {
+        self.builds
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| t.snapshot.status == "running")
+    }
+
+    /// 同步中止全部运行中的构建任务并清理子进程树（托盘退出时调用，防止孤儿进程锁目录）
+    pub fn cancel_all_active_builds_sync(&self) {
+        let pids: Vec<u32> = {
+            let guard = self.builds.lock().unwrap();
+            let mut list = Vec::new();
+            for task in guard.values() {
+                if task.snapshot.status == "running" {
+                    task.cancel_token.cancel();
+                    if let Some(pid) = *task.child_pid.lock().unwrap() {
+                        list.push(pid);
+                    }
+                }
+            }
+            list
+        };
+        for pid in pids {
+            kill_process_tree_sync(pid);
         }
     }
 }

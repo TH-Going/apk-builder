@@ -2,7 +2,7 @@ use crate::core::gradle_renderer::interpolate_vars;
 use crate::error::AppResult;
 use crate::models::project::ProjectConfig;
 use crate::models::recipe::ModuleRecipe;
-use crate::utils::paths::ensure_dir;
+use crate::utils::paths::{ensure_dir, write_if_changed};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -15,11 +15,12 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "\\'")
 }
 
-/// 纯净重渲染 strings.xml / AndroidManifest.xml / dcloud_control.xml 并结构化合并 dcloud_properties.xml
+/// 纯净差量重渲染 strings.xml / AndroidManifest.xml / dcloud_control.xml 并基于 SDK 基线合并 dcloud_properties.xml
 pub fn render_xml_configs(
     app_main_dir: &Path,
     project: &ProjectConfig,
     active_recipes: &[(&ModuleRecipe, &HashMap<String, String>)],
+    sdk_properties_template: Option<&Path>,
 ) -> AppResult<()> {
     // 1. res/values/strings.xml
     let values_dir = app_main_dir.join("res").join("values");
@@ -32,7 +33,7 @@ pub fn render_xml_configs(
 "#,
         xml_escape(&project.app_name)
     );
-    std::fs::write(values_dir.join("strings.xml"), strings_xml)?;
+    write_if_changed(&values_dir.join("strings.xml"), strings_xml)?;
 
     // 2. AndroidManifest.xml（基于纯净标准基线 + 去重权限 + 去重 queries + 配方节点）
     let mut permissions: BTreeSet<String> = [
@@ -146,7 +147,7 @@ pub fn render_xml_configs(
         dark_mode = xml_escape(project.dark_mode.trim()),
         pkg = project.application_id.trim(),
     );
-    std::fs::write(app_main_dir.join("AndroidManifest.xml"), manifest_xml)?;
+    write_if_changed(&app_main_dir.join("AndroidManifest.xml"), manifest_xml)?;
 
     // 3. assets/data/dcloud_control.xml
     let data_dir = app_main_dir.join("assets").join("data");
@@ -167,11 +168,13 @@ pub fn render_xml_configs(
         xml_escape(project.app_id.trim()),
         xml_escape(project.version_name.trim())
     );
-    std::fs::write(data_dir.join("dcloud_control.xml"), control_xml)?;
+    write_if_changed(&data_dir.join("dcloud_control.xml"), control_xml)?;
 
-    // 4. 合并 assets/data/dcloud_properties.xml（基于 SDK 同步过来的文件做幂等去重追加）
+    // 4. 基于纯净 SDK 模板在内存中合并 dcloud_properties.xml 后差量写盘（既防配方关闭残留，又保留 mtime）
     let props_path = data_dir.join("dcloud_properties.xml");
-    let mut props_xml = if props_path.exists() {
+    let mut props_xml = if let Some(tpl) = sdk_properties_template.filter(|p| p.exists()) {
+        std::fs::read_to_string(tpl)?
+    } else if props_path.exists() {
         std::fs::read_to_string(&props_path)?
     } else {
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -207,7 +210,7 @@ pub fn render_xml_configs(
             }
         }
     }
-    std::fs::write(props_path, props_xml)?;
+    write_if_changed(&props_path, props_xml)?;
 
     Ok(())
 }

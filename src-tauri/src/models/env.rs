@@ -21,6 +21,16 @@ pub struct AndroidComponentStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DefenderExclusionStatus {
+    pub supported: bool,
+    pub realtime_enabled: bool,
+    pub excluded: bool,
+    pub target_dir: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvStatusReport {
     pub mise_available: bool,
     pub mise_path: Option<String>,
@@ -36,6 +46,8 @@ pub struct EnvStatusReport {
     pub uni_compiler_available: bool,
     pub uni_compiler_source: String,
     pub uni_compiler_path: Option<String>,
+    #[serde(default)]
+    pub defender_status: Option<DefenderExclusionStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

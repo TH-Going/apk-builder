@@ -1,12 +1,13 @@
 use crate::error::{AppError, AppResult};
 use crate::models::project::NativePluginItem;
 use crate::models::recipe::AarInspectionResult;
-use crate::utils::paths::ensure_dir;
+use crate::utils::paths::{ensure_dir, write_if_changed};
 use regex::Regex;
 use serde_json::json;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// 解析本地自研 .aar 文件（ZIP 结构），提取 AndroidManifest.xml 权限与候选类名
 pub fn inspect_aar(aar_path: &Path) -> AppResult<AarInspectionResult> {
@@ -35,12 +36,17 @@ pub fn inspect_aar(aar_path: &Path) -> AppResult<AarInspectionResult> {
         let mut text = String::new();
         let _ = manifest_entry.read_to_string(&mut text);
 
-        let re_pkg = Regex::new(r#"package\s*=\s*"([^"]+)""#).unwrap();
+        static RE_PKG: OnceLock<Regex> = OnceLock::new();
+        static RE_PERM: OnceLock<Regex> = OnceLock::new();
+
+        let re_pkg = RE_PKG.get_or_init(|| Regex::new(r#"package\s*=\s*"([^"]+)""#).unwrap());
         if let Some(cap) = re_pkg.captures(&text) {
             package_name = Some(cap[1].to_string());
         }
 
-        let re_perm = Regex::new(r#"uses-permission[^>]+android:name\s*=\s*"([^"]+)""#).unwrap();
+        let re_perm = RE_PERM.get_or_init(|| {
+            Regex::new(r#"uses-permission[^>]+android:name\s*=\s*"([^"]+)""#).unwrap()
+        });
         for cap in re_perm.captures_iter(&text) {
             let p = cap[1].to_string();
             if !permissions.contains(&p) {
@@ -122,6 +128,6 @@ pub fn write_uniplugins_json(assets_dir: &Path, plugins: &[NativePluginItem]) ->
         .collect();
 
     let doc = json!({ "nativePlugins": native_list });
-    std::fs::write(target, serde_json::to_string_pretty(&doc)?)?;
+    write_if_changed(&target, serde_json::to_string_pretty(&doc)?)?;
     Ok(())
 }

@@ -2,10 +2,21 @@ use crate::core::mise;
 use crate::error::{AppError, AppResult};
 use crate::models::settings::GlobalSettings;
 use crate::utils::paths::ensure_dir;
-use crate::utils::process::new_hidden_command;
+use crate::utils::process::{new_hidden_command, run_streaming_command};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
+
+fn hx_root_cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 清除 HBuilderX 目录扫描缓存（设置变更时调用）
+pub fn invalidate_hbuilderx_cache() {
+    hx_root_cache().lock().unwrap().clear();
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedUniCompiler {
@@ -16,10 +27,28 @@ pub struct ResolvedUniCompiler {
     pub hx_app_root: Option<PathBuf>,
 }
 
-/// 扫描常见本机 HBuilderX 安装根目录（零配置自动发现，免打开 HBuilderX 窗口）
+/// 扫描常见本机 HBuilderX 安装根目录（带进程内缓存，避免重复扫盘）
 pub fn detect_local_hbuilderx_root(settings: &GlobalSettings) -> Option<PathBuf> {
+    let configured = settings.hbuilderx_cli_path.trim().to_string();
+    if let Some(cached) = hx_root_cache().lock().unwrap().get(&configured).cloned() {
+        if cached
+            .as_ref()
+            .map(|p| p.join("plugins").join("uniapp-cli-vite").exists())
+            .unwrap_or(true)
+        {
+            return cached;
+        }
+    }
+    let found = scan_local_hbuilderx_root(&configured);
+    hx_root_cache()
+        .lock()
+        .unwrap()
+        .insert(configured, found.clone());
+    found
+}
+
+fn scan_local_hbuilderx_root(configured: &str) -> Option<PathBuf> {
     // 1. 若用户在设置里填过 cli.exe 或目录，优先检查
-    let configured = settings.hbuilderx_cli_path.trim();
     if !configured.is_empty() {
         let p = PathBuf::from(configured);
         let root = if p.is_file() {
@@ -269,25 +298,15 @@ export default defineConfig({
     let mut cmd = new_hidden_command("cmd.exe");
     cmd.args(["/C", "npm", "install", "--registry", registry, "--no-audit", "--no-fund"])
         .current_dir(&target_dir)
-        .envs(envs)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .envs(envs);
 
-    let mut child = cmd.spawn()?;
-    if let Some(out) = child.stdout.take() {
-        let mut r = BufReader::new(out).lines();
-        while let Ok(Some(line)) = r.next_line().await {
-            on_log("stdout".to_string(), line);
-        }
-    }
-    if let Some(err) = child.stderr.take() {
-        let mut r = BufReader::new(err).lines();
-        while let Ok(Some(line)) = r.next_line().await {
-            on_log("stderr".to_string(), line);
-        }
-    }
-
-    let status = child.wait().await?;
+    let status = run_streaming_command(cmd, None, None, None, |is_err, line| {
+        on_log(
+            if is_err { "stderr" } else { "stdout" }.to_string(),
+            line,
+        );
+    })
+    .await?;
     if !status.success() {
         return Err(AppError::coded(
             "UNI_COMPILER_INSTALL_FAILED",
@@ -300,12 +319,14 @@ export default defineConfig({
     Ok(target_dir)
 }
 
-/// 纯无头调用 uni-app 编译器直接把项目源码编译为标准离线打包 www 目录（零窗口、免开 HBuilderX）
+/// 纯无头调用 uni-app 编译器直接把项目源码编译为标准离线打包 www 目录（零窗口、免开 HBuilderX，支持实时取消）
 pub async fn compile_uniapp_headless<F>(
     compiler: &ResolvedUniCompiler,
     project_dir: &Path,
     output_www_dir: &Path,
     runtime_envs: &HashMap<String, String>,
+    cancel_token: Option<&CancellationToken>,
+    child_pid_slot: Option<&Arc<Mutex<Option<u32>>>>,
     mut on_log: F,
 ) -> AppResult<()>
 where
@@ -328,6 +349,7 @@ where
     envs.insert("UNI_PLATFORM".to_string(), "app".to_string());
     envs.insert("UNI_APP_PLATFORM".to_string(), "android".to_string());
     envs.insert("NODE_ENV".to_string(), "production".to_string());
+    envs.insert("UNI_APP_SOURCEMAP".to_string(), "false".to_string());
     envs.insert(
         "UNI_CLI_CONTEXT".to_string(),
         compiler.compiler_dir.to_string_lossy().to_string(),
@@ -353,29 +375,14 @@ where
         "app",
     ])
     .current_dir(&compiler.compiler_dir)
-    .envs(&envs)
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
+    .envs(&envs);
 
-    let mut child = cmd.spawn()?;
-    if let Some(out) = child.stdout.take() {
-        let mut r = BufReader::new(out).lines();
-        while let Ok(Some(line)) = r.next_line().await {
-            if !line.trim().is_empty() {
-                on_log("info", line);
-            }
+    let status = run_streaming_command(cmd, None, cancel_token, child_pid_slot, |is_err, line| {
+        if !line.trim().is_empty() {
+            on_log(if is_err { "warn" } else { "info" }, line);
         }
-    }
-    if let Some(err) = child.stderr.take() {
-        let mut r = BufReader::new(err).lines();
-        while let Ok(Some(line)) = r.next_line().await {
-            if !line.trim().is_empty() {
-                on_log("warn", line);
-            }
-        }
-    }
-
-    let status = child.wait().await?;
+    })
+    .await?;
     if !status.success() {
         return Err(AppError::coded(
             "HEADLESS_UNI_BUILD_FAILED",
@@ -397,13 +404,15 @@ where
     Ok(())
 }
 
-/// 纯无头调用 uni-app x 编译器构建 Android 产物（同时支持 Vapor 蒸汽模式与 VDOM 模式）
+/// 纯无头调用 uni-app x 编译器构建 Android 产物（同时支持 Vapor 蒸汽模式与 VDOM 模式，支持实时取消）
 pub async fn compile_uniappx_headless<F>(
     compiler: &ResolvedUniCompiler,
     project_dir: &Path,
     output_dir: &Path,
     is_vapor: bool,
     runtime_envs: &HashMap<String, String>,
+    cancel_token: Option<&CancellationToken>,
+    child_pid_slot: Option<&Arc<Mutex<Option<u32>>>>,
     mut on_log: F,
 ) -> AppResult<()>
 where
@@ -437,6 +446,7 @@ where
         envs.remove("UNI_APP_X_DOM2");
     }
     envs.insert("NODE_ENV".to_string(), "production".to_string());
+    envs.insert("UNI_APP_SOURCEMAP".to_string(), "false".to_string());
     envs.insert(
         "UNI_CLI_CONTEXT".to_string(),
         compiler.compiler_dir.to_string_lossy().to_string(),
@@ -464,29 +474,14 @@ where
         platform_arg,
     ])
     .current_dir(&compiler.compiler_dir)
-    .envs(&envs)
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
+    .envs(&envs);
 
-    let mut child = cmd.spawn()?;
-    if let Some(out) = child.stdout.take() {
-        let mut r = BufReader::new(out).lines();
-        while let Ok(Some(line)) = r.next_line().await {
-            if !line.trim().is_empty() {
-                on_log("info", line);
-            }
+    let status = run_streaming_command(cmd, None, cancel_token, child_pid_slot, |is_err, line| {
+        if !line.trim().is_empty() {
+            on_log(if is_err { "warn" } else { "info" }, line);
         }
-    }
-    if let Some(err) = child.stderr.take() {
-        let mut r = BufReader::new(err).lines();
-        while let Ok(Some(line)) = r.next_line().await {
-            if !line.trim().is_empty() {
-                on_log("warn", line);
-            }
-        }
-    }
-
-    let status = child.wait().await?;
+    })
+    .await?;
     if !status.success() {
         return Err(AppError::coded(
             "HEADLESS_UNIAPPX_BUILD_FAILED",

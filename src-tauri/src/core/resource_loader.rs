@@ -5,13 +5,17 @@ use crate::models::project::{
     ScannedProjectDraft,
 };
 use crate::models::settings::GlobalSettings;
-use crate::utils::paths::{copy_dir_recursive, ensure_dir, parse_jsonc_str};
-use crate::utils::process::new_hidden_command;
+use crate::utils::paths::{
+    compute_source_tree_fingerprint, ensure_dir, parse_jsonc_str, sync_dir_incremental,
+    write_if_changed,
+};
+use crate::utils::process::{new_hidden_command, run_streaming_command};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 /// 打包前探测到的前端编译器版本信息
@@ -650,31 +654,102 @@ pub fn scan_project_directory(dir: &Path) -> AppResult<ScannedProjectDraft> {
     })
 }
 
-/// 在打包第 1 阶段准备并装填标准 uni-app www 资源（支持免开 HBuilderX 直接无头编译）
+/// 快速判断传统 uni-app 本次构建是否真正需要执行耗时数秒的前端无头/CLI 编译（命中缓存则无需预热 Gradle Daemon）
+pub fn will_run_headless_frontend_build(
+    project: &ProjectConfig,
+    settings: &GlobalSettings,
+    workspace_dir: &Path,
+    runtime_envs: &HashMap<String, String>,
+) -> bool {
+    match &project.resource_source {
+        ResourceSource::ExportedDir { .. } => false,
+        ResourceSource::HBuilderXProject { project_dir, .. } => {
+            let pdir = PathBuf::from(project_dir);
+            if !pdir.exists() {
+                return false;
+            }
+            let Some(compiler) =
+                crate::core::uni_compiler::resolve_headless_compiler(settings, Some(runtime_envs))
+            else {
+                return false;
+            };
+            let stage_www = workspace_dir.join(".www-stage");
+            let fp_file = workspace_dir.join(".frontend-stage-fp");
+            let fp_key = format!("uniapp|compiler={}", compiler.compiler_dir.display());
+            let current_fp = compute_source_tree_fingerprint(&pdir, &fp_key);
+            let prev_fp = std::fs::read_to_string(&fp_file).unwrap_or_default();
+            !(prev_fp.trim() == current_fp && stage_www.join("manifest.json").exists())
+        }
+        ResourceSource::CliViteProject {
+            project_dir,
+            build_script,
+            ..
+        } => {
+            let pdir = PathBuf::from(project_dir);
+            let has_script = pdir
+                .join("package.json")
+                .exists()
+                .then(|| std::fs::read_to_string(pdir.join("package.json")).ok())
+                .flatten()
+                .and_then(|s| parse_jsonc_str(&s).ok())
+                .and_then(|v| v.pointer(&format!("/scripts/{build_script}")).cloned())
+                .is_some();
+            if has_script {
+                return true;
+            }
+            let Some(compiler) =
+                crate::core::uni_compiler::resolve_headless_compiler(settings, Some(runtime_envs))
+            else {
+                return false;
+            };
+            let stage_www = workspace_dir.join(".www-stage");
+            let fp_file = workspace_dir.join(".frontend-stage-fp");
+            let fp_key = format!("uniapp|compiler={}", compiler.compiler_dir.display());
+            let current_fp = compute_source_tree_fingerprint(&pdir, &fp_key);
+            let prev_fp = std::fs::read_to_string(&fp_file).unwrap_or_default();
+            !(prev_fp.trim() == current_fp && stage_www.join("manifest.json").exists())
+        }
+    }
+}
+
+/// 在打包第 1 阶段准备并装填标准 uni-app www 资源（支持免开 HBuilderX 直接无头编译、差量同步与实时取消）
 pub async fn prepare_app_resources<F>(
     project: &ProjectConfig,
     settings: &GlobalSettings,
     runtime_envs: &HashMap<String, String>,
     target_apps_dir: &Path,
     sdk_version: Option<&str>,
+    cancel_token: Option<&CancellationToken>,
+    child_pid_slot: Option<&Arc<Mutex<Option<u32>>>>,
     mut on_log: F,
 ) -> AppResult<Vec<String>>
 where
     F: FnMut(&str, String) + Send,
 {
-    if target_apps_dir.exists() {
-        std::fs::remove_dir_all(target_apps_dir)?;
+    ensure_dir(target_apps_dir)?;
+    // 仅清理非当前 app_id 的历史残留目录，保留当前 dst_www 以支持差量同步
+    if let Ok(entries) = std::fs::read_dir(target_apps_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name != project.app_id {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
     }
     let dst_www = target_apps_dir.join(&project.app_id).join("www");
     ensure_dir(&dst_www)?;
 
-    let mut already_compiled_into_dst = false;
-    let mut source_www_dir: Option<PathBuf> = None;
+    let source_www_dir: PathBuf;
 
     match &project.resource_source {
         ResourceSource::ExportedDir { path } => {
             let p = PathBuf::from(path);
-            source_www_dir = Some(resolve_exported_www_dir(&p, &project.app_id)?);
+            source_www_dir = resolve_exported_www_dir(&p, &project.app_id)?;
         }
         ResourceSource::HBuilderXProject { project_dir, .. } => {
             let pdir = PathBuf::from(project_dir);
@@ -684,19 +759,43 @@ where
                 )));
             }
 
-            // 1. 优先直接无头调用 uni-app 编译器（自动发现独立托管编译器或本机 HBuilderX 插件，零窗口）
+            // 1. 优先直接无头调用 uni-app 编译器（带源码树指纹缓存，未改代码直接跳过重复编译）
             if let Some(compiler) =
                 crate::core::uni_compiler::resolve_headless_compiler(settings, Some(runtime_envs))
             {
-                crate::core::uni_compiler::compile_uniapp_headless(
-                    &compiler,
-                    &pdir,
-                    &dst_www,
-                    runtime_envs,
-                    &mut on_log,
-                )
-                .await?;
-                already_compiled_into_dst = true;
+                let ws_root = target_apps_dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .unwrap_or(target_apps_dir);
+                let stage_www = ws_root.join(".www-stage");
+                let fp_file = ws_root.join(".frontend-stage-fp");
+                let fp_key = format!("uniapp|compiler={}", compiler.compiler_dir.display());
+                let current_fp = compute_source_tree_fingerprint(&pdir, &fp_key);
+                let prev_fp = std::fs::read_to_string(&fp_file).unwrap_or_default();
+
+                if prev_fp.trim() == current_fp && stage_www.join("manifest.json").exists() {
+                    on_log(
+                        "info",
+                        "  源码树未变化，命中前端无头编译缓存，跳过重复编译（改任意源码文件即自动重新编译）"
+                            .to_string(),
+                    );
+                } else {
+                    crate::core::uni_compiler::compile_uniapp_headless(
+                        &compiler,
+                        &pdir,
+                        &stage_www,
+                        runtime_envs,
+                        cancel_token,
+                        child_pid_slot,
+                        &mut on_log,
+                    )
+                    .await?;
+                    let _ = std::fs::write(&fp_file, &current_fp);
+                }
+                source_www_dir = stage_www;
             } else {
                 // 2. 若未检测到无头编译器，尝试复用已手动导出的 unpackage/resources 目录
                 let fallback = pdir.join("unpackage").join("resources");
@@ -708,7 +807,7 @@ where
                             fallback.display()
                         ),
                     );
-                    source_www_dir = Some(resolve_exported_www_dir(&fallback, &project.app_id)?);
+                    source_www_dir = resolve_exported_www_dir(&fallback, &project.app_id)?;
                 } else {
                     return Err(AppError::coded(
                         "UNI_COMPILER_NOT_FOUND",
@@ -751,24 +850,18 @@ where
                 let mut cmd = new_hidden_command("cmd.exe");
                 cmd.args(["/C", package_manager, "run", build_script])
                     .current_dir(&pdir)
-                    .envs(runtime_envs)
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
+                    .envs(runtime_envs);
 
-                let mut child = cmd.spawn()?;
-                if let Some(out) = child.stdout.take() {
-                    let mut r = BufReader::new(out).lines();
-                    while let Ok(Some(line)) = r.next_line().await {
-                        on_log("info", line);
-                    }
-                }
-                if let Some(err) = child.stderr.take() {
-                    let mut r = BufReader::new(err).lines();
-                    while let Ok(Some(line)) = r.next_line().await {
-                        on_log("warn", line);
-                    }
-                }
-                let status = child.wait().await?;
+                let status = run_streaming_command(
+                    cmd,
+                    None,
+                    cancel_token,
+                    child_pid_slot,
+                    |is_err, line| {
+                        on_log(if is_err { "warn" } else { "info" }, line);
+                    },
+                )
+                .await?;
                 if !status.success() {
                     return Err(AppError::coded(
                         "VITE_BUILD_FAILED",
@@ -784,7 +877,7 @@ where
                         dist_dir.display()
                     )));
                 }
-                source_www_dir = Some(dist_dir);
+                source_www_dir = dist_dir;
             } else if let Some(compiler) =
                 crate::core::uni_compiler::resolve_headless_compiler(settings, Some(runtime_envs))
             {
@@ -792,15 +885,25 @@ where
                     "info",
                     format!("  package.json 未定义 {build_script}，自动切换为无头编译器直接构建"),
                 );
+                let stage_www = target_apps_dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(|ws| ws.join(".www-stage"))
+                    .unwrap_or_else(|| target_apps_dir.join(".www-stage"));
                 crate::core::uni_compiler::compile_uniapp_headless(
                     &compiler,
                     &pdir,
-                    &dst_www,
+                    &stage_www,
                     runtime_envs,
+                    cancel_token,
+                    child_pid_slot,
                     &mut on_log,
                 )
                 .await?;
-                already_compiled_into_dst = true;
+                source_www_dir = stage_www;
             } else {
                 return Err(AppError::coded(
                     "UNI_COMPILER_NOT_FOUND",
@@ -812,11 +915,14 @@ where
         }
     }
 
-    if !already_compiled_into_dst {
-        if let Some(ref src) = source_www_dir {
-            copy_dir_recursive(src, &dst_www, &[".git", "node_modules"])?;
-        }
-    }
+    let stats = sync_dir_incremental(&source_www_dir, &dst_www, &[".git", "node_modules"], false)?;
+    on_log(
+        "info",
+        format!(
+            "  差量同步 www 资源完成（更新 {} / 命中缓存 {} / 清理 {}）",
+            stats.updated, stats.skipped, stats.removed
+        ),
+    );
 
     // 校验 manifest.json 一致性、编译器版本对齐检查与可选 ignoreVersion 注入
     let manifest_file = dst_www.join("manifest.json");
@@ -880,7 +986,7 @@ where
                             if let Some(compat_obj) = compat_val.as_object_mut() {
                                 compat_obj.insert("ignoreVersion".to_string(), Value::Bool(true));
                                 if let Ok(patched) = serde_json::to_string_pretty(&m) {
-                                    let _ = std::fs::write(&manifest_file, patched);
+                                    let _ = write_if_changed(&manifest_file, patched);
                                     on_log(
                                         "info",
                                         "  已自动向工作区产物 www/manifest.json 写入 plus.compatible.ignoreVersion = true（消除手机端版本不匹配弹窗）".to_string(),
@@ -964,54 +1070,66 @@ pub fn patch_manifest_version_text(
     let mut updated = raw.to_string();
     let mut matched_any = false;
 
+    static RE_VNAME: OnceLock<Regex> = OnceLock::new();
+    static RE_VCODE_STR: OnceLock<Regex> = OnceLock::new();
+    static RE_VCODE_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_VER_BLOCK: OnceLock<Regex> = OnceLock::new();
+    static RE_NAME: OnceLock<Regex> = OnceLock::new();
+    static RE_CODE_STR: OnceLock<Regex> = OnceLock::new();
+    static RE_CODE_NUM: OnceLock<Regex> = OnceLock::new();
+
     // 1. uni-app 源码 manifest.json: "versionName": "1.0.0" / "versionCode": "100" 或 100
-    if let Ok(re_vname) = Regex::new(r#"("versionName"\s*:\s*)"[^"]*""#) {
-        if re_vname.is_match(&updated) {
-            updated = re_vname
-                .replace(&updated, format!(r#"${{1}}"{safe_name}""#))
-                .to_string();
-            matched_any = true;
-        }
+    let re_vname = RE_VNAME.get_or_init(|| Regex::new(r#"("versionName"\s*:\s*)"[^"]*""#).unwrap());
+    if re_vname.is_match(&updated) {
+        updated = re_vname
+            .replace(&updated, format!(r#"${{1}}"{safe_name}""#))
+            .to_string();
+        matched_any = true;
     }
-    if let Ok(re_vcode_str) = Regex::new(r#"("versionCode"\s*:\s*)"[^"]*""#) {
-        if re_vcode_str.is_match(&updated) {
-            updated = re_vcode_str
-                .replace(&updated, format!(r#"${{1}}"{code_str}""#))
+    let re_vcode_str =
+        RE_VCODE_STR.get_or_init(|| Regex::new(r#"("versionCode"\s*:\s*)"[^"]*""#).unwrap());
+    if re_vcode_str.is_match(&updated) {
+        updated = re_vcode_str
+            .replace(&updated, format!(r#"${{1}}"{code_str}""#))
+            .to_string();
+        matched_any = true;
+    } else {
+        let re_vcode_num =
+            RE_VCODE_NUM.get_or_init(|| Regex::new(r#"("versionCode"\s*:\s*)\d+"#).unwrap());
+        if re_vcode_num.is_match(&updated) {
+            updated = re_vcode_num
+                .replace(&updated, format!(r#"${{1}}{code_str}"#))
                 .to_string();
             matched_any = true;
-        } else if let Ok(re_vcode_num) = Regex::new(r#"("versionCode"\s*:\s*)\d+"#) {
-            if re_vcode_num.is_match(&updated) {
-                updated = re_vcode_num
-                    .replace(&updated, format!(r#"${{1}}{code_str}"#))
-                    .to_string();
-                matched_any = true;
-            }
         }
     }
 
     // 2. 导出产物 www/manifest.json: "version": { "name": "1.0.0", "code": "100" }
     if !matched_any {
-        if let Ok(re_ver_block) = Regex::new(r#"(?s)("version"\s*:\s*\{[^}]*\})"#) {
-            if let Some(m) = re_ver_block.find(&updated) {
-                let mut block = m.as_str().to_string();
-                if let Ok(re_name) = Regex::new(r#"("name"\s*:\s*)"[^"]*""#) {
-                    block = re_name
-                        .replace(&block, format!(r#"${{1}}"{safe_name}""#))
+        let re_ver_block =
+            RE_VER_BLOCK.get_or_init(|| Regex::new(r#"(?s)("version"\s*:\s*\{[^}]*\})"#).unwrap());
+        if let Some(m) = re_ver_block.find(&updated) {
+            let mut block = m.as_str().to_string();
+            let re_name = RE_NAME.get_or_init(|| Regex::new(r#"("name"\s*:\s*)"[^"]*""#).unwrap());
+            block = re_name
+                .replace(&block, format!(r#"${{1}}"{safe_name}""#))
+                .to_string();
+            let re_code_str =
+                RE_CODE_STR.get_or_init(|| Regex::new(r#"("code"\s*:\s*)"[^"]*""#).unwrap());
+            if re_code_str.is_match(&block) {
+                block = re_code_str
+                    .replace(&block, format!(r#"${{1}}"{code_str}""#))
+                    .to_string();
+            } else {
+                let re_code_num =
+                    RE_CODE_NUM.get_or_init(|| Regex::new(r#"("code"\s*:\s*)\d+"#).unwrap());
+                if re_code_num.is_match(&block) {
+                    block = re_code_num
+                        .replace(&block, format!(r#"${{1}}{code_str}"#))
                         .to_string();
                 }
-                if let Ok(re_code_str) = Regex::new(r#"("code"\s*:\s*)"[^"]*""#) {
-                    if re_code_str.is_match(&block) {
-                        block = re_code_str
-                            .replace(&block, format!(r#"${{1}}"{code_str}""#))
-                            .to_string();
-                    } else if let Ok(re_code_num) = Regex::new(r#"("code"\s*:\s*)\d+"#) {
-                        block = re_code_num
-                            .replace(&block, format!(r#"${{1}}{code_str}"#))
-                            .to_string();
-                    }
-                }
-                updated.replace_range(m.range(), &block);
             }
+            updated.replace_range(m.range(), &block);
         }
     }
 
@@ -1163,10 +1281,10 @@ fn extract_permission_name(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(re) = Regex::new(r#"android:name\s*=\s*["']([^"']+)["']"#) {
-        if let Some(cap) = re.captures(trimmed) {
-            return Some(cap[1].trim().to_string());
-        }
+    static RE_PERM_NAME: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PERM_NAME.get_or_init(|| Regex::new(r#"android:name\s*=\s*["']([^"']+)["']"#).unwrap());
+    if let Some(cap) = re.captures(trimmed) {
+        return Some(cap[1].trim().to_string());
     }
     Some(trimmed.to_string())
 }

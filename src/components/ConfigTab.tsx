@@ -40,6 +40,7 @@ import type {
 import { FieldLabel } from "./FieldLabel";
 import { getProjectSourceDir } from "./OverviewTab";
 import { isUniAppXKind } from "../utils/projectKind";
+import { formatDisplayDateTime } from "../utils/dateFormat";
 
 const { Text } = Typography;
 
@@ -89,7 +90,7 @@ interface ConfigTabProps {
   onGoManifestTab: () => void;
 }
 
-export const ConfigTab: React.FC<ConfigTabProps> = ({
+export const ConfigTab: React.FC<ConfigTabProps> = React.memo(({
   project,
   settings,
   recipes,
@@ -844,7 +845,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
 
         <Row gutter={[16, 14]}>
           <Col xs={24} md={14}>
-            <FieldLabel text="Keystore 文件 (.jks / .keystore)" />
+            <FieldLabel text="签名证书文件 (.jks / .keystore)" />
             <Space.Compact style={{ width: "100%" }}>
               <Input
                 className="mono"
@@ -861,7 +862,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
             </Space.Compact>
           </Col>
           <Col xs={24} md={10}>
-            <FieldLabel text="Key Alias" />
+            <FieldLabel text="密钥别名 (Key Alias)" />
             <Input
               className="mono"
               value={project.signing.keyAlias}
@@ -873,7 +874,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
             />
           </Col>
           <Col xs={24} md={10}>
-            <FieldLabel text="Store Password（留空保持已存密码）" />
+            <FieldLabel text="证书库密码（留空保持已存密码）" />
             <Input.Password
               placeholder="••••••••"
               value={storePassInput}
@@ -881,7 +882,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
             />
           </Col>
           <Col xs={24} md={10}>
-            <FieldLabel text="Key Password（留空同 Store）" />
+            <FieldLabel text="密钥密码（留空同证书库密码）" />
             <Input.Password
               placeholder="••••••••"
               value={keyPassInput}
@@ -921,7 +922,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
               <Text type="secondary">
                 证书指纹已就绪
                 {project.signing.validUntil
-                  ? ` · 有效期至 ${project.signing.validUntil}`
+                  ? ` · 有效期至 ${formatDisplayDateTime(project.signing.validUntil)}`
                   : ""}
               </Text>
             </Space>
@@ -1134,6 +1135,8 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
         title="一键生成签名证书 (.jks)"
         open={keygenOpen}
         confirmLoading={generatingKey}
+        okText="生成证书"
+        cancelText="取消"
         onCancel={() => setKeygenOpen(false)}
         onOk={handleGenerateKeystore}
       >
@@ -1150,7 +1153,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
           </div>
           <Row gutter={10}>
             <Col span={12}>
-              <FieldLabel text="Key Alias" />
+              <FieldLabel text="密钥别名 (Key Alias)" />
               <Input
                 className="mono"
                 value={keygenDraft.keyAlias}
@@ -1179,6 +1182,8 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
       <Modal
         title="添加自研原生插件 (.aar)"
         open={newPluginOpen}
+        okText="添加插件"
+        cancelText="取消"
         onCancel={() => setNewPluginOpen(false)}
         onOk={handleAddPlugin}
       >
@@ -1214,8 +1219,8 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
                 value={pluginDraft.type}
                 onChange={(v) => setPluginDraft({ ...pluginDraft, type: v })}
                 options={[
-                  { value: "module", label: "module" },
-                  { value: "component", label: "component" },
+                  { value: "module", label: "功能模块 (module)" },
+                  { value: "component", label: "原生组件 (component)" },
                 ]}
               />
             </Col>
@@ -1234,4 +1239,4 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
       </Modal>
     </div>
   );
-};
+});

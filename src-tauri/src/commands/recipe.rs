@@ -1,35 +1,49 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::recipe::{AarInspectionResult, ModuleRecipe};
 use crate::services::recipe_service;
 use crate::state::AppState;
 use tauri::State;
 
 #[tauri::command]
-pub fn recipe_list(state: State<'_, AppState>) -> AppResult<Vec<ModuleRecipe>> {
-    recipe_service::list_recipes(&state)
+pub async fn recipe_list(state: State<'_, AppState>) -> AppResult<Vec<ModuleRecipe>> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || recipe_service::list_recipes(&st))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
-pub fn recipe_upsert(
+pub async fn recipe_upsert(
     state: State<'_, AppState>,
     recipe: ModuleRecipe,
 ) -> AppResult<ModuleRecipe> {
-    recipe_service::upsert_recipe(&state, recipe)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || recipe_service::upsert_recipe(&st, recipe))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
-pub fn recipe_delete(state: State<'_, AppState>, recipe_id: String) -> AppResult<()> {
-    recipe_service::delete_recipe(&state, &recipe_id)
+pub async fn recipe_delete(state: State<'_, AppState>, recipe_id: String) -> AppResult<()> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || recipe_service::delete_recipe(&st, &recipe_id))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
-pub fn recipe_reload(state: State<'_, AppState>) -> AppResult<Vec<ModuleRecipe>> {
-    let list = recipe_service::list_recipes(&state)?;
+pub async fn recipe_reload(state: State<'_, AppState>) -> AppResult<Vec<ModuleRecipe>> {
+    let st = state.inner().clone();
+    let list = tokio::task::spawn_blocking(move || recipe_service::list_recipes(&st))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))??;
     state.emit_state_synced("recipes", None);
     Ok(list)
 }
 
 #[tauri::command]
-pub fn plugin_inspect_aar(aar_path: String) -> AppResult<AarInspectionResult> {
-    recipe_service::inspect_aar(&aar_path)
+pub async fn plugin_inspect_aar(aar_path: String) -> AppResult<AarInspectionResult> {
+    tokio::task::spawn_blocking(move || recipe_service::inspect_aar(&aar_path))
+        .await
+        .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }

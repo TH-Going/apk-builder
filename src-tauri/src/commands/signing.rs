@@ -1,4 +1,4 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::signing::{GenerateKeystoreRequest, KeystoreInspectResult};
 use crate::services::signing_service;
 use crate::state::AppState;
@@ -31,16 +31,23 @@ pub async fn signing_inspect_keystore(
 }
 
 #[tauri::command]
-pub fn signing_save_secret(
+pub async fn signing_save_secret(
     state: State<'_, AppState>,
     project_id: String,
     store_password: String,
     key_password: String,
 ) -> AppResult<()> {
-    signing_service::save_secret(&state, &project_id, store_password, key_password)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        signing_service::save_secret(&st, &project_id, store_password, key_password)
+    })
+    .await
+    .map_err(|e| AppError::coded("TASK_JOIN_ERROR", e.to_string(), None, None))?
 }
 
 #[tauri::command]
-pub fn signing_has_secret(project_id: String) -> bool {
-    signing_service::has_secret(&project_id)
+pub async fn signing_has_secret(project_id: String) -> bool {
+    tokio::task::spawn_blocking(move || signing_service::has_secret(&project_id))
+        .await
+        .unwrap_or(false)
 }

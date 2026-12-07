@@ -210,6 +210,14 @@ export interface AndroidComponentStatus {
   status: string;
 }
 
+export interface DefenderExclusionStatus {
+  supported: boolean;
+  realtimeEnabled: boolean;
+  excluded: boolean;
+  targetDir: string;
+  detail: string;
+}
+
 export interface EnvStatusReport {
   miseAvailable: boolean;
   misePath?: string | null;
@@ -225,6 +233,7 @@ export interface EnvStatusReport {
   uniCompilerAvailable: boolean;
   uniCompilerSource: string;
   uniCompilerPath?: string | null;
+  defenderStatus?: DefenderExclusionStatus | null;
 }
 
 export interface McpStatusInfo {
@@ -291,6 +300,7 @@ export interface BuildStatusSnapshot {
   resultApk?: BuildArtifactResult | null;
   diagnosis?: BuildDiagnosis | null;
   totalLogLines: number;
+  triggerSource?: "ui" | "mcp" | string;
 }
 
 export interface BuildHistoryItem {
@@ -304,6 +314,13 @@ export interface BuildHistoryItem {
   size: string;
   time: string;
   apkPath: string;
+}
+
+export interface DeleteHistoryResult {
+  deletedRecords: number;
+  deletedFiles: number;
+  missingFiles: number;
+  failedFiles: string[];
 }
 
 export interface AarInspectionResult {
